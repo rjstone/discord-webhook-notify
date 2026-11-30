@@ -11,4 +11,4 @@ Only the 2.y.x versions with the latest x are supported.
 
 ## Reporting a Vulnerability
 
-Report using the GitHub repo's [issues tracker](https://github.com/rjstone/discord-webhook-notify/issues).
+Report using the security report button on the upper right of the GitHub repo’s [Security Page](https://github.com/rjstone/discord-webhook-notify/security/policy).
