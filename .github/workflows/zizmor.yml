@@ -1,0 +1,39 @@
+name: zizmor
+permissions: {}
+
+# Static analysis of the GitHub Actions workflows and dependabot.yml. Results
+# are uploaded as SARIF to code scanning (Security > Code scanning), so the job
+# itself does not fail on findings. No pull_request trigger: Dependabot and
+# fork PRs get a read-only token and could not upload the SARIF file.
+
+on:
+  push:
+    branches:
+      - main
+      - v2
+    paths:
+      - .github/workflows/**
+      - .github/dependabot.yml
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write # upload SARIF to code scanning
+      contents: read
+      actions: read
+
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Run zizmor
+        id: zizmor
+        uses: zizmorcore/zizmor-action@53290badfa369cb0bf7ad16342cb62c2fa47ac7b # v0.8.0
