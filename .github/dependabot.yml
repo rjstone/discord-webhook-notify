@@ -4,6 +4,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Wait a few days after a release before proposing it (version updates
+    # only; security updates ignore cooldown). Guards against compromised or
+    # broken releases.
+    cooldown:
+      default-days: 5
     groups:
       actions-minor:
         update-types:
@@ -14,7 +19,16 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 5
+      semver-major-days: 14
     groups:
+      # One PR for all security fixes, instead of one per advisory/package
+      # (a single package such as tar can carry many advisories at once).
+      npm-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
       npm-development:
         dependency-type: development
         update-types:
