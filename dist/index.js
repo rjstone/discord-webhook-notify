@@ -41,11 +41,12 @@ import require$$1$8 from 'node:fs/promises';
 import require$$0$d from 'worker_threads';
 import require$$0$a from 'buffer';
 import require$$6$2 from 'timers/promises';
-import require$$7$1 from 'url';
+import require$$8$1 from 'url';
 import require$$0$9 from 'zlib';
+import require$$4$1 from 'querystring';
 import require$$0$b from 'stream';
 import require$$15 from 'process';
-import require$$4$1 from 'node:timers/promises';
+import require$$4$2 from 'node:timers/promises';
 import require$$9 from 'node:child_process';
 
 // We use any as a valid input type
@@ -2490,11 +2491,77 @@ function requireRequest$1 () {
 	    }
 	  }
 
-	  onUpgrade (statusCode, headers, socket) {
+	  /**
+	   * @param {number|null} statusCode
+	   * @param {Buffer[]|null} headers
+	   * @param {import('node:stream').Duplex} socket
+	   * @param {string} [statusText]
+	   */
+	  onUpgrade (statusCode, headers, socket, statusText = '') {
+	    this.onFinally();
+
 	    assert(!this.aborted);
 	    assert(!this.completed);
 
-	    return this[kHandler].onUpgrade(statusCode, headers, socket)
+	    if (statusCode !== null) {
+	      this.#publishUpgradeHeaders(statusCode, headers, statusText);
+	    }
+
+	    const result = this[kHandler].onUpgrade(statusCode, headers, socket);
+
+	    if (!this.aborted) {
+	      this.completed = true;
+	      if (statusCode !== null) {
+	        this.#publishUpgradeTrailers();
+	      }
+	    }
+
+	    return result
+	  }
+
+	  /**
+	   * @param {number} statusCode
+	   * @param {import('node:http2').IncomingHttpHeaders} headers
+	   * @param {(headers: import('node:http2').IncomingHttpHeaders) => Buffer[]} parseHeaders
+	   * @param {string} [statusText]
+	   */
+	  onUpgradeResponse (statusCode, headers, parseHeaders, statusText = '') {
+	    assert(!this.aborted);
+	    assert(this.completed);
+
+	    if (channels.headers.hasSubscribers) {
+	      this.#publishUpgradeHeaders(statusCode, parseHeaders(headers), statusText);
+	    }
+	    this.#publishUpgradeTrailers();
+	  }
+
+	  /**
+	   * @param {Error} error
+	   */
+	  onUpgradeError (error) {
+	    assert(!this.aborted);
+	    assert(this.completed);
+
+	    if (channels.error.hasSubscribers) {
+	      channels.error.publish({ request: this, error });
+	    }
+	  }
+
+	  /**
+	   * @param {number} statusCode
+	   * @param {Buffer[]} headers
+	   * @param {string} statusText
+	   */
+	  #publishUpgradeHeaders (statusCode, headers, statusText) {
+	    if (channels.headers.hasSubscribers) {
+	      channels.headers.publish({ request: this, response: { statusCode, headers, statusText } });
+	    }
+	  }
+
+	  #publishUpgradeTrailers () {
+	    if (channels.trailers.hasSubscribers) {
+	      channels.trailers.publish({ request: this, trailers: [] });
+	    }
 	  }
 
 	  onComplete (trailers) {
@@ -2724,6 +2791,7 @@ function requireDispatcherBase () {
 	if (hasRequiredDispatcherBase) return dispatcherBase;
 	hasRequiredDispatcherBase = 1;
 
+	const buffer = require$$0$1;
 	const Dispatcher = requireDispatcher();
 	const {
 	  ClientDestroyedError,
@@ -2736,6 +2804,7 @@ function requireDispatcherBase () {
 	const kOnClosed = Symbol('onClosed');
 	const kInterceptedDispatch = Symbol('Intercepted Dispatch');
 	const kWebSocketOptions = Symbol('webSocketOptions');
+	const kEventSourceOptions = Symbol('eventSourceOptions');
 
 	class DispatcherBase extends Dispatcher {
 	  constructor (opts) {
@@ -2746,12 +2815,19 @@ function requireDispatcherBase () {
 	    this[kClosed] = false;
 	    this[kOnClosed] = [];
 	    this[kWebSocketOptions] = opts?.webSocket ?? {};
+	    this[kEventSourceOptions] = opts?.eventSource ?? {};
 	  }
 
 	  get webSocketOptions () {
 	    return {
 	      maxFragments: this[kWebSocketOptions].maxFragments ?? 131072,
 	      maxPayloadSize: this[kWebSocketOptions].maxPayloadSize ?? 128 * 1024 * 1024
+	    }
+	  }
+
+	  get eventSourceOptions () {
+	    return {
+	      maxEventSize: this[kEventSourceOptions].maxEventSize ?? buffer.kStringMaxLength
 	    }
 	  }
 
@@ -8948,9 +9024,31 @@ function requireClientH1 () {
 	  finish () {
 	    assert(currentParser === null);
 	    assert(this.ptr != null);
-	    assert(!this.paused);
 
 	    const { llhttp } = this;
+
+	    // The peer closed the connection. If the body parser was paused by
+	    // backpressure we must finish parsing before signalling EOF, otherwise
+	    // llhttp_finish() would crash (it used to assert !paused) or report a
+	    // half-parsed message. Backpressure is advisory here: onData keeps buffering
+	    // delivered bytes into the response stream, so resume across pauses and
+	    // drain whatever is still buffered on the socket. A Content-Length/chunked
+	    // body reaches on_message_complete during execute(); an EOF-delimited body
+	    // stays paused (its length is unknown) and is completed by llhttp_finish().
+	    if (this.paused) {
+	      let data;
+	      do {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	        data = this.socket.read() || EMPTY_BUF;
+	        this.execute(data);
+	      } while (this.paused && data.length > 0)
+
+	      if (this.paused) {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	      }
+	    }
 
 	    let ret;
 
@@ -9077,7 +9175,7 @@ function requireClientH1 () {
 	  }
 
 	  onUpgrade (head) {
-	    const { upgrade, client, socket, headers, statusCode } = this;
+	    const { upgrade, client, socket, headers, statusCode, statusText } = this;
 
 	    assert(upgrade);
 	    assert(client[kSocket] === socket);
@@ -9112,9 +9210,10 @@ function requireClientH1 () {
 	    client.emit('disconnect', client[kUrl], [client], new InformationalError('upgrade'));
 
 	    try {
-	      request.onUpgrade(statusCode, headers, socket);
-	    } catch (err) {
-	      util.destroy(socket, err);
+	      request.onUpgrade(statusCode, headers, socket, statusText);
+	    } catch (error) {
+	      util.errorRequest(client, request, error);
+	      util.destroy(socket, error);
 	    }
 
 	    client[kResume]();
@@ -9371,8 +9470,6 @@ function requireClientH1 () {
 	  socket[kParser] = new Parser(client, socket, llhttpInstance);
 
 	  addListener(socket, 'error', function (err) {
-	    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID');
-
 	    const parser = this[kParser];
 
 	    // On Mac OS, we get an ECONNRESET even if there is a full body to be forwarded
@@ -9695,12 +9792,22 @@ function requireClientH1 () {
 	  const socket = client[kSocket];
 	  clearIdleSocketValidation(socket);
 
-	  const abort = (err) => {
-	    if (request.aborted || request.completed) {
+	  /**
+	   * @param {Error} [error]
+	   */
+	  const abort = (error) => {
+	    if (request.aborted) {
 	      return
 	    }
 
-	    util.errorRequest(client, request, err || new RequestAbortedError());
+	    if (request.completed) {
+	      if (request.upgrade || request.method === 'CONNECT') {
+	        util.destroy(socket, new InformationalError('aborted'));
+	      }
+	      return
+	    }
+
+	    util.errorRequest(client, request, error || new RequestAbortedError());
 
 	    util.destroy(body);
 	    util.destroy(socket, new InformationalError('aborted'));
@@ -10158,6 +10265,7 @@ function requireClientH2 () {
 	hasRequiredClientH2 = 1;
 
 	const assert = require$$0$3;
+	const { errorMonitor } = require$$0$2;
 	const { pipeline } = require$$0$4;
 	const util = requireUtil$8();
 	const {
@@ -10234,6 +10342,15 @@ function requireClientH2 () {
 	  return result
 	}
 
+	/**
+	 * @param {import('node:http2').IncomingHttpHeaders} headers
+	 * @returns {Buffer[]}
+	 */
+	function parseH2ResponseHeaders (headers) {
+	  const { [HTTP2_HEADER_STATUS]: _statusCode, ...realHeaders } = headers;
+	  return parseH2Headers(realHeaders)
+	}
+
 	async function connectH2 (client, socket) {
 	  client[kSocket] = socket;
 
@@ -10283,8 +10400,6 @@ function requireClientH2 () {
 	  socket[kHTTP2Session] = session;
 
 	  util.addListener(socket, 'error', function (err) {
-	    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID');
-
 	    this[kError] = err;
 
 	    this[kClient][kOnError](err);
@@ -10358,8 +10473,6 @@ function requireClientH2 () {
 	}
 
 	function onHttp2SessionError (err) {
-	  assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID');
-
 	  this[kSocket][kError] = err;
 	  this[kClient][kOnError](err);
 	}
@@ -10454,22 +10567,32 @@ function requireClientH2 () {
 	  headers[HTTP2_HEADER_AUTHORITY] = host || `${hostname}${port ? `:${port}` : ''}`;
 	  headers[HTTP2_HEADER_METHOD] = method;
 
-	  const abort = (err) => {
-	    if (request.aborted || request.completed) {
+	  /**
+	   * @param {Error} [error]
+	   */
+	  const abort = (error) => {
+	    if (request.aborted) {
 	      return
 	    }
 
-	    err = err || new RequestAbortedError();
+	    if (request.completed) {
+	      if (method === 'CONNECT' && stream != null) {
+	        util.destroy(stream, error || new RequestAbortedError());
+	      }
+	      return
+	    }
 
-	    util.errorRequest(client, request, err);
+	    error = error || new RequestAbortedError();
+
+	    util.errorRequest(client, request, error);
 
 	    if (stream != null) {
-	      util.destroy(stream, err);
+	      util.destroy(stream, error);
 	    }
 
 	    // We do not destroy the socket as we can continue using the session
 	    // the stream get's destroyed and the session remains to create new streams
-	    util.destroy(body, err);
+	    util.destroy(body, error);
 	    client[kQueue][client[kRunningIdx]++] = null;
 	    client[kResume]();
 	  };
@@ -10488,25 +10611,57 @@ function requireClientH2 () {
 
 	  if (method === 'CONNECT') {
 	    session.ref();
-	    // We are already connected, streams are pending, first request
-	    // will create a new stream. We trigger a request to create the stream and wait until
-	    // `ready` event is triggered
 	    // We disabled endStream to allow the user to write to the stream
 	    stream = session.request(headers, { endStream: false, signal });
+	    let upgradeResponseFinished = false;
 
-	    if (stream.id && !stream.pending) {
-	      request.onUpgrade(null, null, stream);
-	      ++session[kOpenStreams];
-	      client[kQueue][client[kRunningIdx]++] = null;
-	    } else {
-	      stream.once('ready', () => {
+	    /**
+	     * @param {import('node:http2').IncomingHttpHeaders} headers
+	     */
+	    const onResponse = (headers) => {
+	      upgradeResponseFinished = true;
+	      stream.off(errorMonitor, onUpgradeError);
+	      request.onUpgradeResponse(Number(headers[HTTP2_HEADER_STATUS]), headers, parseH2ResponseHeaders);
+	    };
+
+	    /**
+	     * @param {Error} error
+	     */
+	    const onUpgradeError = (error) => {
+	      upgradeResponseFinished = true;
+	      stream.off('response', onResponse);
+	      request.onUpgradeError(error);
+	    };
+
+	    const onReady = () => {
+	      try {
 	        request.onUpgrade(null, null, stream);
-	        ++session[kOpenStreams];
-	        client[kQueue][client[kRunningIdx]++] = null;
-	      });
-	    }
+	      } catch (error) {
+	        stream.off('response', onResponse);
+	        abort(error);
+	        return
+	      }
+
+	      if (request.aborted) {
+	        return
+	      }
+
+	      stream.off('error', abort);
+	      stream.once(errorMonitor, onUpgradeError);
+	      client[kQueue][client[kRunningIdx]++] = null;
+	    };
+
+	    stream.once('response', onResponse);
+	    stream.once('error', abort);
+	    ++session[kOpenStreams];
+	    onReady();
 
 	    stream.once('close', () => {
+	      if (!upgradeResponseFinished && request.completed) {
+	        stream.off('response', onResponse);
+	        stream.off(errorMonitor, onUpgradeError);
+	        request.onUpgradeError(new InformationalError(`HTTP/2: "stream error" received - code ${stream.rstCode}`));
+	      }
 	      session[kOpenStreams] -= 1;
 	      if (session[kOpenStreams] === 0) session.unref();
 	    });
@@ -11025,8 +11180,17 @@ function requireRedirectHandler () {
 	    // Remove headers referring to the original URL.
 	    // By default it is Host only, unless it's a 303 (see below), which removes also all Content-* headers.
 	    // https://tools.ietf.org/html/rfc7231#section-6.4
-	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin);
+	    // this.opts.origin may be a URL object or a non-canonical string, while
+	    // origin is always URL.origin, so compare normalized origins.
+	    const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin;
+	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin);
 	    this.opts.path = path;
+	    if (crossOrigin && this.opts.servername != null) {
+	      // A TLS servername chosen for the original host must not be used to
+	      // verify the certificate of another origin. Let the next request derive
+	      // it from the new host instead.
+	      this.opts.servername = null;
+	    }
 	    this.opts.origin = origin;
 	    this.opts.maxRedirections = 0;
 	    this.opts.query = null;
@@ -11265,9 +11429,10 @@ function requireClient$1 () {
 	    // h2
 	    maxConcurrentStreams,
 	    allowH2,
-	    webSocket
+	    webSocket,
+	    eventSource
 	  } = {}) {
-	    super({ webSocket });
+	    super({ webSocket, eventSource });
 
 	    if (keepAlive !== undefined) {
 	      throw new InvalidArgumentError('unsupported keepAlive, use pipelining=0 instead')
@@ -12512,7 +12677,7 @@ function requireAgent () {
 	}
 
 	class Agent extends DispatcherBase {
-	  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, ...options } = {}) {
+	  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, tls, ...options } = {}) {
 	    if (typeof factory !== 'function') {
 	      throw new InvalidArgumentError('factory must be a function.')
 	    }
@@ -12531,11 +12696,15 @@ function requireAgent () {
 	      connect = { ...connect };
 	    }
 
+	    if (tls && typeof tls !== 'function') {
+	      tls = { ...tls };
+	    }
+
 	    this[kInterceptors] = options.interceptors?.Agent && Array.isArray(options.interceptors.Agent)
 	      ? options.interceptors.Agent
 	      : [createRedirectInterceptor({ maxRedirections })];
 
-	    this[kOptions] = { ...util.deepClone(options), connect };
+	    this[kOptions] = { ...util.deepClone(options), connect, tls };
 	    this[kOptions].interceptors = options.interceptors
 	      ? { ...options.interceptors }
 	      : undefined;
@@ -12740,7 +12909,10 @@ function requireProxyAgent () {
 	      : [];
 	    this[kRequestTls] = opts.requestTls;
 	    this[kProxyTls] = opts.proxyTls;
-	    this[kProxyHeaders] = opts.headers || {};
+	    // Copy the caller's headers: proxy-authorization is added below, and it
+	    // must not leak into an object the caller shares with other agents (such
+	    // as the HTTP and HTTPS proxies of an EnvHttpProxyAgent) or requests.
+	    this[kProxyHeaders] = { ...opts.headers };
 	    this[kTunnelProxy] = proxyTunnel;
 
 	    if (opts.auth && opts.token) {
@@ -12938,18 +13110,36 @@ function requireEnvHttpProxyAgent () {
 
 	    const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts;
 
-	    this[kNoProxyAgent] = new Agent(agentOpts);
+	    // The environment picks the route (direct, NO_PROXY or proxied), so the
+	    // TLS options for the target must apply on every route, merged the same
+	    // way: field by field, `connect` over `requestTls` over `tls`. The direct
+	    // Agent reads them from `connect` and `tls`, a ProxyAgent from
+	    // `requestTls`. A `connect` function is a custom connector: it is used
+	    // as-is on direct routes and cannot be applied to the target of a proxy.
+	    const { connect, tls, requestTls } = agentOpts;
+	    const connectOpts = typeof connect === 'function' ? undefined : connect;
+	    const tlsOpts = typeof tls === 'object' ? tls : undefined;
+
+	    this[kNoProxyAgent] = new Agent(
+	      requestTls && typeof connect !== 'function'
+	        ? { ...agentOpts, connect: { ...requestTls, ...connect } }
+	        : agentOpts
+	    );
+
+	    const proxyOpts = connectOpts || tlsOpts
+	      ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } }
+	      : agentOpts;
 
 	    const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY;
 	    if (HTTP_PROXY) {
-	      this[kHttpProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTP_PROXY });
+	      this[kHttpProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTP_PROXY });
 	    } else {
 	      this[kHttpProxyAgent] = this[kNoProxyAgent];
 	    }
 
 	    const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY;
 	    if (HTTPS_PROXY) {
-	      this[kHttpsProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTPS_PROXY });
+	      this[kHttpsProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTPS_PROXY });
 	    } else {
 	      this[kHttpsProxyAgent] = this[kHttpProxyAgent];
 	    }
@@ -13281,7 +13471,10 @@ function requireRetryHandler () {
 	    this.retryCount += 1;
 
 	    if (statusCode >= 300) {
-	      if (this.retryOpts.statusCodes.includes(statusCode) === false) {
+	      // Only expose a response if no earlier attempt has reached the caller.
+	      // Otherwise abort this attempt so the error settles the existing body
+	      // instead of replacing it with a new response.
+	      if (!this.headersSent && this.retryOpts.statusCodes.includes(statusCode) === false) {
 	        this.headersSent = true;
 	        this.checkpointResponseEnd(headers, resume);
 	        return this.handler.onHeaders(
@@ -14401,6 +14594,9 @@ function requireApiStream () {
 	    this.body = body;
 	    this.onInfo = onInfo || null;
 	    this.throwOnError = throwOnError || false;
+	    // Set once the factory's writable is tracked: from then on its lifecycle
+	    // owns the callback, which must not be invoked from onError.
+	    this.responseStarted = false;
 
 	    if (util.isStream(body)) {
 	      body.on('error', (err) => {
@@ -14479,12 +14675,16 @@ function requireApiStream () {
 	        }
 
 	        this.callback = null;
-	        this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        if (callback) {
+	          this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        }
 
 	        if (err) {
 	          abort();
 	        }
 	      });
+
+	      this.responseStarted = true;
 	    }
 
 	    res.on('drain', resume);
@@ -14528,7 +14728,7 @@ function requireApiStream () {
 	    if (res) {
 	      this.res = null;
 	      util.destroy(res, err);
-	    } else if (callback) {
+	    } else if (callback && !this.responseStarted) {
 	      this.callback = null;
 	      queueMicrotask(() => {
 	        this.runInAsyncScope(callback, null, err, { opaque });
@@ -16132,6 +16332,9 @@ function requireGlobal () {
 	const { InvalidArgumentError } = requireErrors$1();
 	const Agent = requireAgent();
 
+	// Fallback storage for when globalThis is not extensible (e.g. frozen)
+	let fallbackDispatcher;
+
 	if (getGlobalDispatcher() === undefined) {
 	  setGlobalDispatcher(new Agent());
 	}
@@ -16140,16 +16343,27 @@ function requireGlobal () {
 	  if (!agent || typeof agent.dispatch !== 'function') {
 	    throw new InvalidArgumentError('Argument agent must implement Agent')
 	  }
-	  Object.defineProperty(globalThis, globalDispatcher, {
-	    value: agent,
-	    writable: true,
-	    enumerable: false,
-	    configurable: false
-	  });
+
+	  try {
+	    Object.defineProperty(globalThis, globalDispatcher, {
+	      value: agent,
+	      writable: true,
+	      enumerable: false,
+	      configurable: false
+	    });
+	  } catch (err) {
+	    // globalThis is not extensible (e.g. Object.freeze(globalThis))
+	    // Use fallback storage instead
+	    if (err instanceof TypeError) {
+	      fallbackDispatcher = agent;
+	      return
+	    }
+	    throw err
+	  }
 	}
 
 	function getGlobalDispatcher () {
-	  return globalThis[globalDispatcher]
+	  return globalThis[globalDispatcher] ?? fallbackDispatcher
 	}
 
 	global$1 = {
@@ -21075,8 +21289,10 @@ function requireFetch () {
 	  // 19. Run these steps in parallel:
 
 	  //    1. Run these steps, but abort when fetchParams is canceled:
-	  fetchParams.controller.onAborted = onAborted;
-	  fetchParams.controller.on('terminated', onAborted);
+	  if (!fetchParams.controller.resume) {
+	    fetchParams.controller.on('terminated', onAborted);
+	  }
+
 	  fetchParams.controller.resume = async () => {
 	    // 1. While true
 	    while (true) {
@@ -21245,8 +21461,6 @@ function requireFetch () {
 	          }
 	          location = headersList.get('location', true);
 
-	          this.body = new Readable({ read: resume });
-
 	          const decoders = [];
 
 	          const willFollow = location && request.redirect === 'follow' &&
@@ -21264,7 +21478,7 @@ function requireFetch () {
 	            // CVE fix similar to urllib3 (GHSA-gm62-xv2j-4w53) and curl (CVE-2022-32206).
 	            const maxContentEncodings = 5;
 	            if (codings.length > maxContentEncodings) {
-	              reject(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`));
+	              this.abort(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`));
 	              return true
 	            }
 
@@ -21296,6 +21510,8 @@ function requireFetch () {
 	              }
 	            }
 	          }
+
+	          this.body = new Readable({ read: resume });
 
 	          const onError = this.onError.bind(this);
 
@@ -21341,10 +21557,6 @@ function requireFetch () {
 	        onComplete () {
 	          if (this.abort) {
 	            fetchParams.controller.off('terminated', this.abort);
-	          }
-
-	          if (fetchParams.controller.onAborted) {
-	            fetchParams.controller.off('terminated', fetchParams.controller.onAborted);
 	          }
 
 	          fetchParams.controller.ended = true;
@@ -24974,7 +25186,7 @@ function requireUtil$2 () {
 
 	const { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = requireSymbols$1();
 	const { states, opcodes } = requireConstants$2();
-	const { ErrorEvent, createFastMessageEvent } = requireEvents$1();
+	const { ErrorEvent, CloseEvent, createFastMessageEvent } = requireEvents$1();
 	const { isUtf8 } = require$$0$1;
 	const { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = requireDataUrl();
 
@@ -25174,11 +25386,26 @@ function requireUtil$2 () {
 	    response.socket.destroy();
 	  }
 
+	  // A connection that was never established has no socket close listener,
+	  // so the connection is closed here instead of in onSocketClose.
+	  const wasConnecting = isConnecting(ws);
+
+	  if (wasConnecting) {
+	    ws[kReadyState] = states.CLOSED;
+	  }
+
 	  if (reason) {
 	    // TODO: process.nextTick
 	    fireEvent('error', ws, (type, init) => new ErrorEvent(type, init), {
 	      error: new Error(reason),
 	      message: reason
+	    });
+	  }
+
+	  if (wasConnecting) {
+	    fireEvent('close', ws, (type, init) => new CloseEvent(type, init), {
+	      wasClean: false,
+	      code: 1006
 	    });
 	  }
 	}
@@ -25414,7 +25641,7 @@ function requireConnection () {
 	  kReceivedClose,
 	  kResponse
 	} = requireSymbols$1();
-	const { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$2();
+	const { fireEvent, failWebsocketConnection, isConnecting, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$2();
 	const { channels } = requireDiagnostics();
 	const { CloseEvent } = requireEvents$1();
 	const { makeRequest } = requireRequest();
@@ -25513,7 +25740,10 @@ function requireConnection () {
 	      // 1. If response is a network error or its status is not 101,
 	      //    fail the WebSocket connection.
 	      if (response.type === 'error' || response.status !== 101) {
-	        failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        // close() aborts the fetch after it has already failed the connection.
+	        if (isConnecting(ws)) {
+	          failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        }
 	        return
 	      }
 
@@ -26144,6 +26374,20 @@ function requireReceiver$1 () {
 	        if (isControlFrame(this.#info.opcode)) {
 	          this.#loop = this.parseControlFrame(body);
 	          this.#state = parserStates.INFO;
+
+	          // If the automatic PONG/CLOSE reply filled the socket's write buffer,
+	          // stop parsing and resume on drain so a PING flood cannot grow the
+	          // outbound queue without bound.
+	          const socket = this.ws[kResponse].socket;
+	          if (this.#loop && socket.writableNeedDrain) {
+	            this.#loop = false;
+	            socket.once('drain', () => {
+	              if (this.destroyed) return
+	              this.#loop = true;
+	              this.run(callback);
+	            });
+	            return
+	          }
 	        } else {
 	          if (!this.#info.compressed) {
 	            if (!this.writeFragments(body)) {
@@ -27175,6 +27419,7 @@ var hasRequiredEventsourceStream;
 function requireEventsourceStream () {
 	if (hasRequiredEventsourceStream) return eventsourceStream;
 	hasRequiredEventsourceStream = 1;
+	const buffer = require$$0$1;
 	const { Transform } = require$$0$4;
 	const { isASCIINumber, isValidLastEventId } = requireUtil$1();
 
@@ -27199,10 +27444,18 @@ function requireEventsourceStream () {
 	 */
 	const SPACE = 0x20;
 
+	const defaultMaxEventSize = buffer.kStringMaxLength;
+
 	const DATA = Buffer.from('data');
 	const EVENT = Buffer.from('event');
 	const ID = Buffer.from('id');
 	const RETRY = Buffer.from('retry');
+
+	// Each data field creates a string node, and each unconsumed input chunk keeps
+	// a Buffer wrapper. The absolute ceiling protects the large default byte limit.
+	const minParserItems = 1024;
+	const maxParserItems = 131072;
+	const bytesPerParserItem = 128;
 
 	function isASCIINumberBytes (buffer, start) {
 	  if (start >= buffer.length) {
@@ -27240,6 +27493,12 @@ function requireEventsourceStream () {
 	  }
 
 	  return true
+	}
+
+	function createMaxEventSizeExceededError () {
+	  const error = new Error('EventSource message size exceeded');
+	  error.aborted = false;
+	  return error
 	}
 
 	/**
@@ -27290,6 +27549,13 @@ function requireEventsourceStream () {
 	  pos = 0
 	  lineChunkIndex = 0
 	  linePos = 0
+	  lineLength = 0
+	  eventSize = 0
+	  eventFieldSizes = { data: 0, event: 0, id: 0, retry: 0 }
+	  dataLineCount = 0
+	  maxEventSize
+	  maxDataLines
+	  maxBufferedChunks
 
 	  event = {
 	    data: undefined,
@@ -27300,6 +27566,7 @@ function requireEventsourceStream () {
 
 	  /**
 	   * @param {object} options
+	   * @param {number} [options.maxEventSize]
 	   * @param {eventSourceSettings} options.eventSourceSettings
 	   * @param {Function} [options.push]
 	   */
@@ -27311,6 +27578,12 @@ function requireEventsourceStream () {
 	    super(options);
 
 	    this.state = options.eventSourceSettings || {};
+	    this.maxEventSize = options.maxEventSize ?? defaultMaxEventSize;
+	    const parserItemLimit = this.maxEventSize > 0
+	      ? Math.min(maxParserItems, Math.max(minParserItems, Math.floor(this.maxEventSize / bytesPerParserItem)))
+	      : 0;
+	    this.maxDataLines = parserItemLimit;
+	    this.maxBufferedChunks = parserItemLimit;
 	    if (options.push) {
 	      this.push = options.push;
 	    }
@@ -27328,6 +27601,14 @@ function requireEventsourceStream () {
 	      return
 	    }
 
+	    // A leading line ending can immediately release the currently buffered
+	    // line, even when it uses the final allowed chunk slot.
+	    if (this.maxEventSize > 0 &&
+	        this.chunks.length >= this.maxBufferedChunks &&
+	        chunk[0] !== LF && chunk[0] !== CR) {
+	      callback(createMaxEventSizeExceededError());
+	      return
+	    }
 	    this.chunks.push(chunk);
 
 	    // Strip leading byte-order-mark if we opened the stream and started
@@ -27406,7 +27687,12 @@ function requireEventsourceStream () {
 
 	        // In any case, we can process the line as we reached an
 	        // end-of-line character
-	        this.parseLine(this.readLine(), this.event);
+	        try {
+	          this.parseLine(this.readLine(), this.event);
+	        } catch (error) {
+	          callback(error);
+	          return
+	        }
 	        this.consumeCurrentByte();
 	        // A line was processed and this could be the end of the event. We need
 	        // to check if the next line is empty to determine if the event is
@@ -27415,15 +27701,28 @@ function requireEventsourceStream () {
 	        continue
 	      }
 
+	      // readLine() is only called after CR or LF. Reject an unfinished line
+	      // before it can retain an unbounded number of decoded chunks. The seven
+	      // extra bytes allow the longest field prefix ("event: " or "retry: ").
+	      if (this.maxEventSize > 0 && ++this.lineLength > this.maxEventSize + 7) {
+	        callback(createMaxEventSizeExceededError());
+	        return
+	      }
 	      this.advanceCursor();
 	    }
 
 	    callback();
 	  }
 
+	  _destroy (error, callback) {
+	    this.chunks.length = 0;
+	    this.clearEvent();
+	    super._destroy(error, callback);
+	  }
+
 	  /**
 	   * @param {Buffer} line
-	   * @param {EventStreamEvent} event
+	   * @param {EventSourceStreamEvent} event
 	   */
 	  parseLine (line, event) {
 	    // If the line is empty (a blank line)
@@ -27457,6 +27756,13 @@ function requireEventsourceStream () {
 	    }
 
 	    if (isFieldName(line, fieldLength, DATA)) {
+	      if (this.maxEventSize > 0 && this.dataLineCount >= this.maxDataLines) {
+	        throw createMaxEventSizeExceededError()
+	      }
+	      const valueBytes = line.length - valueStart;
+	      const dataSize = this.eventFieldSizes.data + (event.data === undefined ? 0 : 1) + valueBytes;
+	      this.setEventFieldSize('data', dataSize);
+
 	      const value = line.toString('utf8', valueStart);
 
 	      if (event.data === undefined) {
@@ -27464,11 +27770,13 @@ function requireEventsourceStream () {
 	      } else {
 	        event.data += `\n${value}`;
 	      }
+	      this.dataLineCount++;
 	      return
 	    }
 
 	    if (isFieldName(line, fieldLength, RETRY)) {
 	      if (isASCIINumberBytes(line, valueStart)) {
+	        this.setEventFieldSize('retry', line.length - valueStart);
 	        event.retry = line.toString('utf8', valueStart);
 	      }
 	      return
@@ -27476,18 +27784,27 @@ function requireEventsourceStream () {
 
 	    if (isFieldName(line, fieldLength, ID)) {
 	      if (isValidLastEventIdBytes(line, valueStart)) {
+	        this.setEventFieldSize('id', line.length - valueStart);
 	        event.id = line.toString('utf8', valueStart);
 	      }
 	      return
 	    }
 
 	    if (isFieldName(line, fieldLength, EVENT)) {
-	      const value = line.toString('utf8', valueStart);
-
-	      if (value.length > 0) {
-	        event.event = value;
+	      if (valueStart < line.length) {
+	        this.setEventFieldSize('event', line.length - valueStart);
+	        event.event = line.toString('utf8', valueStart);
 	      }
 	    }
+	  }
+
+	  setEventFieldSize (field, size) {
+	    const eventSize = this.eventSize - this.eventFieldSizes[field] + size;
+	    if (this.maxEventSize > 0 && eventSize > this.maxEventSize) {
+	      throw createMaxEventSizeExceededError()
+	    }
+	    this.eventSize = eventSize;
+	    this.eventFieldSizes[field] = size;
 	  }
 
 	  /**
@@ -27520,6 +27837,12 @@ function requireEventsourceStream () {
 	    this.event.event = undefined;
 	    this.event.id = undefined;
 	    this.event.retry = undefined;
+	    this.eventSize = 0;
+	    this.dataLineCount = 0;
+	    this.eventFieldSizes.data = 0;
+	    this.eventFieldSizes.event = 0;
+	    this.eventFieldSizes.id = 0;
+	    this.eventFieldSizes.retry = 0;
 	  }
 
 	  hasPendingEvent () {
@@ -27555,14 +27878,16 @@ function requireEventsourceStream () {
 	  syncLineStartToCursor () {
 	    this.lineChunkIndex = this.chunkIndex;
 	    this.linePos = this.pos;
+	    this.lineLength = 0;
 	    this.dropConsumedChunks();
 	  }
 
 	  dropConsumedChunks () {
-	    while (this.lineChunkIndex > 0) {
-	      this.chunks.shift();
-	      this.lineChunkIndex--;
-	      this.chunkIndex--;
+	    if (this.lineChunkIndex > 0) {
+	      const consumed = this.lineChunkIndex;
+	      this.chunks.splice(0, consumed);
+	      this.lineChunkIndex = 0;
+	      this.chunkIndex -= consumed;
 	    }
 
 	    if (this.chunkIndex === this.chunks.length) {
@@ -27688,6 +28013,7 @@ function requireEventsource () {
 	const { delay } = requireUtil$1();
 	const { kEnumerableProperty } = requireUtil$8();
 	const { environmentSettingsObject } = requireUtil$7();
+	const { getGlobalDispatcher } = requireGlobal();
 
 	let experimentalWarned = false;
 
@@ -27969,6 +28295,7 @@ function requireEventsource () {
 
 	      const eventSourceStream = new EventSourceStream({
 	        eventSourceSettings: this.#state,
+	        maxEventSize: this.#dispatcher.eventSourceOptions?.maxEventSize,
 	        push: (event) => {
 	          this.dispatchEvent(createFastMessageEvent(
 	            event.type,
@@ -28147,7 +28474,8 @@ function requireEventsource () {
 	  },
 	  {
 	    key: 'dispatcher', // undici only
-	    converter: webidl.converters.any
+	    converter: webidl.converters.any,
+	    defaultValue: () => getGlobalDispatcher()
 	  }
 	]);
 
@@ -29063,8 +29391,17 @@ function __disposeResources(env) {
   return next();
 }
 
-function __rewriteRelativeImportExtension(path, preserveJsx) {
+function __rewriteRelativeImportExtension(path, preserveJsx, extraExtensions, ignoreCase) {
   if (typeof path === "string" && /^\.\.?\//.test(path)) {
+      if (extraExtensions) {
+          for (var extension in extraExtensions) {
+              var suffix = path.slice(-extension.length);
+              if (suffix === extension || ignoreCase && suffix.toLowerCase() === extension.toLowerCase()) {
+                  var output = extraExtensions[extension];
+                  return output === extension ? path : path.slice(0, -extension.length) + output;
+              }
+          }
+      }
       return path.replace(/\.(tsx)$|((?:\.d)?)((?:\.[^./]+?)?)\.([cm]?)ts$/i, function (m, tsx, d, ext, cm) {
           return tsx ? preserveJsx ? ".jsx" : ".js" : d && (!ext || !cm) ? m : (d + ext + "." + cm.toLowerCase() + "js");
       });
@@ -29307,6 +29644,7 @@ function requireV10$5 () {
 	 */
 	var GatewayIntentBits;
 	(function (GatewayIntentBits) {
+	    GatewayIntentBits[GatewayIntentBits["None"] = 0] = "None";
 	    GatewayIntentBits[GatewayIntentBits["Guilds"] = 1] = "Guilds";
 	    GatewayIntentBits[GatewayIntentBits["GuildMembers"] = 2] = "GuildMembers";
 	    GatewayIntentBits[GatewayIntentBits["GuildModeration"] = 4] = "GuildModeration";
@@ -29342,12 +29680,11 @@ function requireV10$5 () {
 	 */
 	var GatewayCapabilityBits;
 	(function (GatewayCapabilityBits) {
+	    GatewayCapabilityBits[GatewayCapabilityBits["None"] = 0] = "None";
 	    /**
 	     * Opts the client into receiving {@link https://docs.discord.com/developers/resources/channel#channel-object-obfuscated-channels | obfuscated channel metadata} over the Gateway for channels it can't view
 	     *
-	     * @unstable `CHANNEL_OBFUSCATION` is a temporary, testing-only opt-in for channel obfuscation. This opt-in mechanism
-	     * will change before the feature reaches general availability. Obfuscation is then planned to apply to all bots
-	     * automatically, even when they don't provide this capability.
+	     * @deprecated Channel obfuscation now applies to all bots automatically, so this capability no longer has any effect
 	     */
 	    GatewayCapabilityBits[GatewayCapabilityBits["ChannelObfuscation"] = 32768] = "ChannelObfuscation";
 	})(GatewayCapabilityBits || (v10$9.GatewayCapabilityBits = GatewayCapabilityBits = {}));
@@ -29537,6 +29874,12 @@ function requireGlobals () {
 		     * The `id` group property is present on the `exec` result of this expression
 		     */
 		    Role: /<@&(?<id>\d{17,20})>/,
+		    /**
+		     * Regular expression for matching a game profile mention
+		     *
+		     * The `id` group property is present on the `exec` result of this expression
+		     */
+		    GameProfile: /<@\$(?<id>\d{17,20})>/,
 		    /**
 		     * Regular expression for matching a application command mention
 		     *
@@ -29962,6 +30305,7 @@ function requireApplication$1 () {
 	 */
 	var ApplicationFlags;
 	(function (ApplicationFlags) {
+	    ApplicationFlags[ApplicationFlags["None"] = 0] = "None";
 	    /**
 	     * @unstable This application flag is currently not documented by Discord but has a known value which we will try to keep up to date.
 	     */
@@ -30106,6 +30450,40 @@ function requireApplication$1 () {
 	return application;
 }
 
+var applicationIdentityProfile = {};
+
+var hasRequiredApplicationIdentityProfile;
+
+function requireApplicationIdentityProfile () {
+	if (hasRequiredApplicationIdentityProfile) return applicationIdentityProfile;
+	hasRequiredApplicationIdentityProfile = 1;
+	/**
+	 * Types extracted from https://docs.discord.com/developers/resources/application-identity-profile
+	 */
+	Object.defineProperty(applicationIdentityProfile, "__esModule", { value: true });
+	applicationIdentityProfile.ApplicationIdentityProfileDynamicFieldType = void 0;
+	/**
+	 * @see {@link https://docs.discord.com/developers/resources/application-identity-profile#dynamic-field-object-dynamic-field-types}
+	 */
+	var ApplicationIdentityProfileDynamicFieldType;
+	(function (ApplicationIdentityProfileDynamicFieldType) {
+	    /**
+	     * A text value
+	     */
+	    ApplicationIdentityProfileDynamicFieldType[ApplicationIdentityProfileDynamicFieldType["String"] = 1] = "String";
+	    /**
+	     * A numeric value
+	     */
+	    ApplicationIdentityProfileDynamicFieldType[ApplicationIdentityProfileDynamicFieldType["Number"] = 2] = "Number";
+	    /**
+	     * A media object (image URL)
+	     */
+	    ApplicationIdentityProfileDynamicFieldType[ApplicationIdentityProfileDynamicFieldType["Media"] = 3] = "Media";
+	})(ApplicationIdentityProfileDynamicFieldType || (applicationIdentityProfile.ApplicationIdentityProfileDynamicFieldType = ApplicationIdentityProfileDynamicFieldType = {}));
+	
+	return applicationIdentityProfile;
+}
+
 var auditLog = {};
 
 var hasRequiredAuditLog;
@@ -30130,6 +30508,7 @@ function requireAuditLog () {
 	    AuditLogEvent[AuditLogEvent["ChannelOverwriteCreate"] = 13] = "ChannelOverwriteCreate";
 	    AuditLogEvent[AuditLogEvent["ChannelOverwriteUpdate"] = 14] = "ChannelOverwriteUpdate";
 	    AuditLogEvent[AuditLogEvent["ChannelOverwriteDelete"] = 15] = "ChannelOverwriteDelete";
+	    AuditLogEvent[AuditLogEvent["ChannelPositionUpdate"] = 16] = "ChannelPositionUpdate";
 	    AuditLogEvent[AuditLogEvent["MemberKick"] = 20] = "MemberKick";
 	    AuditLogEvent[AuditLogEvent["MemberPrune"] = 21] = "MemberPrune";
 	    AuditLogEvent[AuditLogEvent["MemberBanAdd"] = 22] = "MemberBanAdd";
@@ -30142,6 +30521,7 @@ function requireAuditLog () {
 	    AuditLogEvent[AuditLogEvent["RoleCreate"] = 30] = "RoleCreate";
 	    AuditLogEvent[AuditLogEvent["RoleUpdate"] = 31] = "RoleUpdate";
 	    AuditLogEvent[AuditLogEvent["RoleDelete"] = 32] = "RoleDelete";
+	    AuditLogEvent[AuditLogEvent["RolePositionUpdate"] = 33] = "RolePositionUpdate";
 	    AuditLogEvent[AuditLogEvent["InviteCreate"] = 40] = "InviteCreate";
 	    AuditLogEvent[AuditLogEvent["InviteUpdate"] = 41] = "InviteUpdate";
 	    AuditLogEvent[AuditLogEvent["InviteDelete"] = 42] = "InviteDelete";
@@ -30405,7 +30785,7 @@ function requireChannel$1 () {
 	     */
 	    ChannelType[ChannelType["GuildForum"] = 15] = "GuildForum";
 	    /**
-	     * A channel like forum channels but contains media for server subscriptions
+	     * A channel that can only contain threads, similar to `GuildForum` channels
 	     *
 	     * @see {@link https://creator-support.discord.com/hc/articles/14346342766743}
 	     */
@@ -30463,6 +30843,7 @@ function requireChannel$1 () {
 	})(ThreadAutoArchiveDuration || (channel$1.ThreadAutoArchiveDuration = ThreadAutoArchiveDuration = {}));
 	var ThreadMemberFlags;
 	(function (ThreadMemberFlags) {
+	    ThreadMemberFlags[ThreadMemberFlags["None"] = 0] = "None";
 	    /**
 	     * @unstable This thread member flag is currently not documented by Discord but has a known value which we will try to keep up to date.
 	     */
@@ -30485,12 +30866,13 @@ function requireChannel$1 () {
 	 */
 	var ChannelFlags;
 	(function (ChannelFlags) {
+	    ChannelFlags[ChannelFlags["None"] = 0] = "None";
 	    /**
 	     * @unstable This channel flag is currently not documented by Discord but has a known value which we will try to keep up to date.
 	     */
 	    ChannelFlags[ChannelFlags["GuildFeedRemoved"] = 1] = "GuildFeedRemoved";
 	    /**
-	     * This thread is pinned to the top of its parent forum channel
+	     * This thread is pinned to the top of its parent `GuildForum` or `GuildMedia` channel
 	     */
 	    ChannelFlags[ChannelFlags["Pinned"] = 2] = "Pinned";
 	    /**
@@ -30498,7 +30880,7 @@ function requireChannel$1 () {
 	     */
 	    ChannelFlags[ChannelFlags["ActiveChannelsRemoved"] = 4] = "ActiveChannelsRemoved";
 	    /**
-	     * Whether a tag is required to be specified when creating a thread in a forum channel.
+	     * Whether a tag is required to be specified when creating a thread in a `GuildForum` or a `GuildMedia` channel.
 	     * Tags are specified in the `applied_tags` field
 	     */
 	    ChannelFlags[ChannelFlags["RequireTag"] = 16] = "RequireTag";
@@ -30635,6 +31017,7 @@ function requireGateway () {
 	 */
 	var ActivityFlags;
 	(function (ActivityFlags) {
+	    ActivityFlags[ActivityFlags["None"] = 0] = "None";
 	    ActivityFlags[ActivityFlags["Instance"] = 1] = "Instance";
 	    ActivityFlags[ActivityFlags["Join"] = 2] = "Join";
 	    ActivityFlags[ActivityFlags["Spectate"] = 4] = "Spectate";
@@ -30743,6 +31126,7 @@ function requireGuild$1 () {
 	 */
 	var GuildSystemChannelFlags;
 	(function (GuildSystemChannelFlags) {
+	    GuildSystemChannelFlags[GuildSystemChannelFlags["None"] = 0] = "None";
 	    /**
 	     * Suppress member join notifications
 	     */
@@ -30816,9 +31200,21 @@ function requireGuild$1 () {
 	     */
 	    GuildFeature["Discoverable"] = "DISCOVERABLE";
 	    /**
+	     * Guild is able to set gradient colors to roles
+	     */
+	    GuildFeature["EnhancedRoleColors"] = "ENHANCED_ROLE_COLORS";
+	    /**
 	     * Guild is able to be featured in the directory
 	     */
 	    GuildFeature["Featurable"] = "FEATURABLE";
+	    /**
+	     * Guild has access to guest invites
+	     */
+	    GuildFeature["GuestsEnabled"] = "GUESTS_ENABLED";
+	    /**
+	     * Guild has access to set guild tags
+	     */
+	    GuildFeature["GuildTags"] = "GUILD_TAGS";
 	    /**
 	     * Guild is listed in a directory channel
 	     */
@@ -30850,15 +31246,15 @@ function requireGuild$1 () {
 	     */
 	    GuildFeature["MemberVerificationGateEnabled"] = "MEMBER_VERIFICATION_GATE_ENABLED";
 	    /**
-	     * Guild has increased custom soundboard sound slots
-	     */
-	    GuildFeature["MoreSoundboard"] = "MORE_SOUNDBOARD";
-	    /**
 	     * Guild has enabled monetization
 	     *
 	     * @unstable This feature is no longer documented by Discord
 	     */
 	    GuildFeature["MonetizationEnabled"] = "MONETIZATION_ENABLED";
+	    /**
+	     * Guild has increased custom soundboard sound slots
+	     */
+	    GuildFeature["MoreSoundboard"] = "MORE_SOUNDBOARD";
 	    /**
 	     * Guild has increased custom sticker slots
 	     */
@@ -30872,6 +31268,12 @@ function requireGuild$1 () {
 	     */
 	    GuildFeature["Partnered"] = "PARTNERED";
 	    /**
+	     * Guild has migrated to the new pin messages permission
+	     *
+	     * @unstable This feature is currently not documented by Discord, but has known value
+	     */
+	    GuildFeature["PinPermissionMigrationComplete"] = "PIN_PERMISSION_MIGRATION_COMPLETE";
+	    /**
 	     * Guild can be previewed before joining via Membership Screening or the directory
 	     */
 	    GuildFeature["PreviewEnabled"] = "PREVIEW_ENABLED";
@@ -30879,6 +31281,10 @@ function requireGuild$1 () {
 	     * Guild has access to create private threads
 	     */
 	    GuildFeature["PrivateThreads"] = "PRIVATE_THREADS";
+	    /**
+	     * Guild has enabled requiring admin to prune members
+	     */
+	    GuildFeature["PruneRequiresAdmin"] = "PRUNE_REQUIRES_ADMIN";
 	    /**
 	     * Guild has disabled alerts for join raids in the configured safety alerts channel
 	     */
@@ -30920,30 +31326,13 @@ function requireGuild$1 () {
 	     * Guild has enabled the welcome screen
 	     */
 	    GuildFeature["WelcomeScreenEnabled"] = "WELCOME_SCREEN_ENABLED";
-	    /**
-	     * Guild has access to set guild tags
-	     */
-	    GuildFeature["GuildTags"] = "GUILD_TAGS";
-	    /**
-	     * Guild is able to set gradient colors to roles
-	     */
-	    GuildFeature["EnhancedRoleColors"] = "ENHANCED_ROLE_COLORS";
-	    /**
-	     * Guild has access to guest invites
-	     */
-	    GuildFeature["GuestsEnabled"] = "GUESTS_ENABLED";
-	    /**
-	     * Guild has migrated to the new pin messages permission
-	     *
-	     * @unstable This feature is currently not documented by Discord, but has known value
-	     */
-	    GuildFeature["PinPermissionMigrationComplete"] = "PIN_PERMISSION_MIGRATION_COMPLETE";
 	})(GuildFeature || (guild.GuildFeature = GuildFeature = {}));
 	/**
 	 * @see {@link https://discord.com/developers/docs/resources/guild#guild-member-object-guild-member-flags}
 	 */
 	var GuildMemberFlags;
 	(function (GuildMemberFlags) {
+	    GuildMemberFlags[GuildMemberFlags["None"] = 0] = "None";
 	    /**
 	     * Member has left and rejoined the guild
 	     */
@@ -31373,11 +31762,17 @@ function requireResponses () {
 	     */
 	    InteractionResponseType[InteractionResponseType["DeferredChannelMessageWithSource"] = 5] = "DeferredChannelMessageWithSource";
 	    /**
-	     * ACK a button interaction and update it to a loading state
+	     * ACK a component or modal submit interaction and update it to a loading state
+	     *
+	     * @remarks
+	     * Only valid for component-based and modal submit interactions
 	     */
 	    InteractionResponseType[InteractionResponseType["DeferredMessageUpdate"] = 6] = "DeferredMessageUpdate";
 	    /**
-	     * ACK a button interaction and edit the message to which the button was attached
+	     * ACK a component or modal submit interaction and edit the message to which the component was attached
+	     *
+	     * @remarks
+	     * Only valid for component-based and modal submit interactions
 	     */
 	    InteractionResponseType[InteractionResponseType["UpdateMessage"] = 7] = "UpdateMessage";
 	    /**
@@ -31452,6 +31847,7 @@ function requireInvite$2 () {
 	 */
 	var InviteFlags;
 	(function (InviteFlags) {
+	    InviteFlags[InviteFlags["None"] = 0] = "None";
 	    InviteFlags[InviteFlags["IsGuestInvite"] = 1] = "IsGuestInvite";
 	})(InviteFlags || (invite$1.InviteFlags = InviteFlags = {}));
 	/**
@@ -31475,6 +31871,32 @@ function requireInvite$2 () {
 	return invite$1;
 }
 
+var lobby = {};
+
+var hasRequiredLobby;
+
+function requireLobby () {
+	if (hasRequiredLobby) return lobby;
+	hasRequiredLobby = 1;
+	/**
+	 * Types extracted from https://docs.discord.com/developers/resources/lobby
+	 */
+	Object.defineProperty(lobby, "__esModule", { value: true });
+	lobby.LobbyMemberFlags = void 0;
+	/**
+	 * @see {@link https://docs.discord.com/developers/resources/lobby#lobby-member-object-lobby-member-flags}
+	 */
+	var LobbyMemberFlags;
+	(function (LobbyMemberFlags) {
+	    /**
+	     * User can link a text channel to a lobby
+	     */
+	    LobbyMemberFlags[LobbyMemberFlags["CanLinkLobby"] = 1] = "CanLinkLobby";
+	})(LobbyMemberFlags || (lobby.LobbyMemberFlags = LobbyMemberFlags = {}));
+	
+	return lobby;
+}
+
 var message = {};
 
 var hasRequiredMessage$1;
@@ -31484,7 +31906,7 @@ function requireMessage$1 () {
 	hasRequiredMessage$1 = 1;
 	// Types extracted from https://discord.com/developers/docs/resources/message.
 	Object.defineProperty(message, "__esModule", { value: true });
-	message.MessageSearchSortMode = message.MessageSearchEmbedType = message.MessageSearchHasType = message.MessageSearchAuthorType = message.SeparatorSpacingSize = message.UnfurledMediaItemFlags = message.UnfurledMediaItemLoadingState = message.SelectMenuDefaultValueType = message.TextInputStyle = message.ButtonStyle = message.ComponentType = message.AllowedMentionsTypes = message.AttachmentFlags = message.EmbedMediaFlags = message.EmbedFlags = message.EmbedType = message.BaseThemeType = message.MessageFlags = message.MessageReferenceType = message.MessageActivityType = message.MessageType = void 0;
+	message.MessageSearchSortMode = message.MessageSearchEmbedType = message.MessageSearchHasType = message.MessageSearchAuthorType = message.SeparatorSpacingSize = message.UnfurledMediaItemFlags = message.UnfurledMediaItemContentScanMetadataFlags = message.UnfurledMediaItemLoadingState = message.SelectMenuDefaultValueType = message.TextInputStyle = message.MenuActionItemStyle = message.ButtonStyle = message.ComponentType = message.AllowedMentionsTypes = message.AttachmentFlags = message.EmbedMediaFlags = message.EmbedFlags = message.EmbedType = message.BaseThemeType = message.MessageFlags = message.MessageReferenceType = message.MessageActivityType = message.MessageType = void 0;
 	/**
 	 * @see {@link https://discord.com/developers/docs/resources/message#message-object-message-types}
 	 */
@@ -31562,6 +31984,7 @@ function requireMessage$1 () {
 	 */
 	var MessageFlags;
 	(function (MessageFlags) {
+	    MessageFlags[MessageFlags["None"] = 0] = "None";
 	    /**
 	     * This message has been published to subscribed channels (via Channel Following)
 	     */
@@ -31650,6 +32073,10 @@ function requireMessage$1 () {
 	     */
 	    EmbedType["Video"] = "video";
 	    /**
+	     * Audio embed rendered with an inline audio player
+	     */
+	    EmbedType["Audio"] = "audio";
+	    /**
 	     * Animated gif image embed rendered as a video embed
 	     */
 	    EmbedType["GIFV"] = "gifv";
@@ -31671,22 +32098,42 @@ function requireMessage$1 () {
 	     * Poll result embed
 	     */
 	    EmbedType["PollResult"] = "poll_result";
+	    /**
+	     * Link preview built from Discord components
+	     *
+	     * @see {@link https://docs.discord.com/developers/link-previews/component-embeds}
+	     */
+	    EmbedType["Components"] = "components";
 	})(EmbedType || (message.EmbedType = EmbedType = {}));
 	/**
 	 * @see {@link https://docs.discord.com/developers/resources/message#embed-object-embed-flags}
 	 */
 	var EmbedFlags;
 	(function (EmbedFlags) {
+	    EmbedFlags[EmbedFlags["None"] = 0] = "None";
+	    /**
+	     * This embed's media was flagged as explicit by Discord's content scanning
+	     */
+	    EmbedFlags[EmbedFlags["ContainsExplicitContent"] = 16] = "ContainsExplicitContent";
 	    /**
 	     * This embed is a fallback for a reply to an activity card
 	     */
 	    EmbedFlags[EmbedFlags["IsContentInventoryEntry"] = 32] = "IsContentInventoryEntry";
+	    /**
+	     * This embed's media was flagged as gore by Discord's content scanning
+	     */
+	    EmbedFlags[EmbedFlags["ContainsGoreContent"] = 64] = "ContainsGoreContent";
+	    /**
+	     * This embed's media was flagged as self-harm by Discord's content scanning
+	     */
+	    EmbedFlags[EmbedFlags["ContainsSelfHarmContent"] = 128] = "ContainsSelfHarmContent";
 	})(EmbedFlags || (message.EmbedFlags = EmbedFlags = {}));
 	/**
 	 * @see {@link https://docs.discord.com/developers/resources/message#embed-object-embed-media-flags}
 	 */
 	var EmbedMediaFlags;
 	(function (EmbedMediaFlags) {
+	    EmbedMediaFlags[EmbedMediaFlags["None"] = 0] = "None";
 	    /**
 	     * This image is animated
 	     */
@@ -31697,6 +32144,7 @@ function requireMessage$1 () {
 	 */
 	var AttachmentFlags;
 	(function (AttachmentFlags) {
+	    AttachmentFlags[AttachmentFlags["None"] = 0] = "None";
 	    /**
 	     * This attachment is a Clip from a stream
 	     *
@@ -31718,9 +32166,21 @@ function requireMessage$1 () {
 	     */
 	    AttachmentFlags[AttachmentFlags["IsSpoiler"] = 8] = "IsSpoiler";
 	    /**
+	     * This attachment was flagged as explicit by Discord's content scanning
+	     */
+	    AttachmentFlags[AttachmentFlags["ContainsExplicitContent"] = 16] = "ContainsExplicitContent";
+	    /**
 	     * This attachment is an animated image
 	     */
 	    AttachmentFlags[AttachmentFlags["IsAnimated"] = 32] = "IsAnimated";
+	    /**
+	     * this attachment was flagged as gore by Discord's content scanning
+	     */
+	    AttachmentFlags[AttachmentFlags["ContainsGoreContent"] = 64] = "ContainsGoreContent";
+	    /**
+	     * This attachment was flagged as self-harm by Discord's content scanning
+	     */
+	    AttachmentFlags[AttachmentFlags["ContainsSelfHarmContent"] = 128] = "ContainsSelfHarmContent";
 	})(AttachmentFlags || (message.AttachmentFlags = AttachmentFlags = {}));
 	/**
 	 * @see {@link https://discord.com/developers/docs/resources/message#allowed-mentions-object-allowed-mention-types}
@@ -31829,6 +32289,14 @@ function requireMessage$1 () {
 	     * Single checkbox for binary choice
 	     */
 	    ComponentType[ComponentType["Checkbox"] = 23] = "Checkbox";
+	    /**
+	     * @unstable This component is not publicly released and is currently in preview.
+	     */
+	    ComponentType[ComponentType["OverflowMenu"] = 25] = "OverflowMenu";
+	    /**
+	     * @unstable This component is not publicly released and is currently in preview.
+	     */
+	    ComponentType[ComponentType["MenuActionItem"] = 26] = "MenuActionItem";
 	    // EVERYTHING BELOW THIS LINE SHOULD BE OLD NAMES FOR RENAMED ENUM MEMBERS //
 	    /**
 	     * Select menu for picking from defined text options
@@ -31868,6 +32336,25 @@ function requireMessage$1 () {
 	    ButtonStyle[ButtonStyle["Premium"] = 6] = "Premium";
 	})(ButtonStyle || (message.ButtonStyle = ButtonStyle = {}));
 	/**
+	 * @see {@link https://docs.discord.com/developers/components/reference}
+	 * @unstable This enum is not publicly released and is currently in preview.
+	 */
+	var MenuActionItemStyle;
+	(function (MenuActionItemStyle) {
+	    /**
+	     * A standard action
+	     */
+	    MenuActionItemStyle[MenuActionItemStyle["Default"] = 1] = "Default";
+	    /**
+	     * An action with irreversible consequences
+	     */
+	    MenuActionItemStyle[MenuActionItemStyle["Danger"] = 2] = "Danger";
+	    /**
+	     * Navigates to a URL
+	     */
+	    MenuActionItemStyle[MenuActionItemStyle["Link"] = 3] = "Link";
+	})(MenuActionItemStyle || (message.MenuActionItemStyle = MenuActionItemStyle = {}));
+	/**
 	 * @see {@link https://discord.com/developers/docs/components/reference#text-input-text-input-styles}
 	 */
 	var TextInputStyle;
@@ -31901,10 +32388,30 @@ function requireMessage$1 () {
 	    UnfurledMediaItemLoadingState[UnfurledMediaItemLoadingState["LoadedNotFound"] = 3] = "LoadedNotFound";
 	})(UnfurledMediaItemLoadingState || (message.UnfurledMediaItemLoadingState = UnfurledMediaItemLoadingState = {}));
 	/**
+	 * @see {@link https://docs.discord.com/developers/components/reference#unfurled-media-item-content-scan-metadata-flags}
+	 */
+	var UnfurledMediaItemContentScanMetadataFlags;
+	(function (UnfurledMediaItemContentScanMetadataFlags) {
+	    UnfurledMediaItemContentScanMetadataFlags[UnfurledMediaItemContentScanMetadataFlags["None"] = 0] = "None";
+	    /**
+	     * This media was flagged as explicit by Discord's content scanning
+	     */
+	    UnfurledMediaItemContentScanMetadataFlags[UnfurledMediaItemContentScanMetadataFlags["IsExplicitContent"] = 1] = "IsExplicitContent";
+	    /**
+	     * This media was flagged as gore by Discord's content scanning
+	     */
+	    UnfurledMediaItemContentScanMetadataFlags[UnfurledMediaItemContentScanMetadataFlags["IsGoreContent"] = 2] = "IsGoreContent";
+	    /**
+	     * This media was flagged as self-harm by Discord's content scanning
+	     */
+	    UnfurledMediaItemContentScanMetadataFlags[UnfurledMediaItemContentScanMetadataFlags["IsSelfHarmContent"] = 4] = "IsSelfHarmContent";
+	})(UnfurledMediaItemContentScanMetadataFlags || (message.UnfurledMediaItemContentScanMetadataFlags = UnfurledMediaItemContentScanMetadataFlags = {}));
+	/**
 	 * @see {@link https://docs.discord.com/developers/components/reference#unfurled-media-item-unfurled-media-item-flags}
 	 */
 	var UnfurledMediaItemFlags;
 	(function (UnfurledMediaItemFlags) {
+	    UnfurledMediaItemFlags[UnfurledMediaItemFlags["None"] = 0] = "None";
 	    /**
 	     * This image is animated
 	     */
@@ -32127,6 +32634,7 @@ function requireMonetization$1 () {
 	 */
 	var SKUFlags;
 	(function (SKUFlags) {
+	    SKUFlags[SKUFlags["None"] = 0] = "None";
 	    /**
 	     * SKU is available for purchase
 	     */
@@ -32313,15 +32821,15 @@ function requireOauth2 () {
 	     */
 	    OAuth2Scopes["ApplicationsEntitlements"] = "applications.entitlements";
 	    /**
-	     * Allows your app to know a user's friends and implicit relationships - requires Discord approval
+	     * Allows your app to access a user's Discord Friends list, their pending requests, and blocked users. This scope is part of the Social SDK
 	     */
 	    OAuth2Scopes["RelationshipsRead"] = "relationships.read";
 	    /**
-	     * Allows your app to fetch data from a user's "Now Playing/Recently Played" list - requires Discord approval
+	     * Allows your app to fetch data from a user's "Now Playing/Recently Played" list - not currently available for apps
 	     */
 	    OAuth2Scopes["ActivitiesRead"] = "activities.read";
 	    /**
-	     * Allows your app to update a user's activity - requires Discord approval (NOT REQUIRED FOR GAMESDK ACTIVITY MANAGER)
+	     * Allows your app to update a user's activity - not currently available for apps (NOT REQUIRED FOR GAMESDK ACTIVITY MANAGER)
 	     *
 	     * @see {@link https://discord.com/developers/docs/game-sdk/activities}
 	     */
@@ -32339,7 +32847,7 @@ function requireOauth2 () {
 	     */
 	    OAuth2Scopes["ApplicationsCommandsUpdate"] = "applications.commands.update";
 	    /**
-	     * Allows your app to update permissions for its commands using a Bearer token - client credentials grant only
+	     * Allows your app to update permissions for its commands in a guild a user has permissions to
 	     *
 	     * @see {@link https://discord.com/developers/docs/interactions/application-commands}
 	     */
@@ -32366,6 +32874,7 @@ function requirePermissions () {
 	 */
 	var RoleFlags;
 	(function (RoleFlags) {
+	    RoleFlags[RoleFlags["None"] = 0] = "None";
 	    /**
 	     * Role can be selected by members in an onboarding prompt
 	     */
@@ -32521,6 +33030,7 @@ function requireUser$1 () {
 	 */
 	var UserFlags;
 	(function (UserFlags) {
+	    UserFlags[UserFlags["None"] = 0] = "None";
 	    /**
 	     * Discord Employee
 	     */
@@ -32642,6 +33152,10 @@ function requireUser$1 () {
 	var ConnectionService;
 	(function (ConnectionService) {
 	    ConnectionService["AmazonMusic"] = "amazon-music";
+	    /**
+	     * @deprecated Battle.net connections were removed on September 22, 2026
+	     * @see {@link https://github.com/discord/discord-api-docs/pull/8621}
+	     */
 	    ConnectionService["BattleNet"] = "battlenet";
 	    ConnectionService["Bluesky"] = "bluesky";
 	    ConnectionService["BungieNet"] = "bungie";
@@ -32652,11 +33166,19 @@ function requireUser$1 () {
 	    ConnectionService["Facebook"] = "facebook";
 	    ConnectionService["GitHub"] = "github";
 	    ConnectionService["Instagram"] = "instagram";
+	    /**
+	     * @deprecated No longer returned.
+	     * @see {@link https://docs.discord.com/developers/change-log#deprecation-riot-games-connections-in-get-current-user-connections}
+	     */
 	    ConnectionService["LeagueOfLegends"] = "leagueoflegends";
 	    ConnectionService["Mastodon"] = "mastodon";
 	    ConnectionService["PayPal"] = "paypal";
 	    ConnectionService["PlayStationNetwork"] = "playstation";
 	    ConnectionService["Reddit"] = "reddit";
+	    /**
+	     * @deprecated No longer returned.
+	     * @see {@link https://docs.discord.com/developers/change-log#deprecation-riot-games-connections-in-get-current-user-connections}
+	     */
 	    ConnectionService["RiotGames"] = "riotgames";
 	    ConnectionService["Roblox"] = "roblox";
 	    ConnectionService["Spotify"] = "spotify";
@@ -32805,6 +33327,7 @@ function requireV10$4 () {
 		Object.defineProperty(exports, "__esModule", { value: true });
 		__exportStar(requireCommon$2(), exports);
 		__exportStar(requireApplication$1(), exports);
+		__exportStar(requireApplicationIdentityProfile(), exports);
 		__exportStar(requireAuditLog(), exports);
 		__exportStar(requireAutoModeration(), exports);
 		__exportStar(requireChannel$1(), exports);
@@ -32813,6 +33336,7 @@ function requireV10$4 () {
 		__exportStar(requireGuildScheduledEvent$1(), exports);
 		__exportStar(requireInteractions(), exports);
 		__exportStar(requireInvite$2(), exports);
+		__exportStar(requireLobby(), exports);
 		__exportStar(requireMessage$1(), exports);
 		__exportStar(requireMonetization$1(), exports);
 		__exportStar(requireOauth2(), exports);
@@ -32841,6 +33365,7 @@ const ApplicationCommandOptionType = mod$3.ApplicationCommandOptionType;
 const ApplicationCommandPermissionType = mod$3.ApplicationCommandPermissionType;
 const ApplicationCommandType = mod$3.ApplicationCommandType;
 const ApplicationFlags = mod$3.ApplicationFlags;
+const ApplicationIdentityProfileDynamicFieldType = mod$3.ApplicationIdentityProfileDynamicFieldType;
 const ApplicationIntegrationType = mod$3.ApplicationIntegrationType;
 const ApplicationRoleConnectionMetadataType = mod$3.ApplicationRoleConnectionMetadataType;
 const ApplicationWebhookEventStatus = mod$3.ApplicationWebhookEventStatus;
@@ -32892,7 +33417,9 @@ const InteractionType = mod$3.InteractionType;
 const InviteFlags = mod$3.InviteFlags;
 const InviteTargetType = mod$3.InviteTargetType;
 const InviteType = mod$3.InviteType;
+const LobbyMemberFlags = mod$3.LobbyMemberFlags;
 const MembershipScreeningFieldType = mod$3.MembershipScreeningFieldType;
+const MenuActionItemStyle = mod$3.MenuActionItemStyle;
 const MessageActivityType = mod$3.MessageActivityType;
 const MessageFlags = mod$3.MessageFlags;
 const MessageReferenceType = mod$3.MessageReferenceType;
@@ -32923,6 +33450,7 @@ const TeamMemberRole = mod$3.TeamMemberRole;
 const TextInputStyle = mod$3.TextInputStyle;
 const ThreadAutoArchiveDuration = mod$3.ThreadAutoArchiveDuration;
 const ThreadMemberFlags = mod$3.ThreadMemberFlags;
+const UnfurledMediaItemContentScanMetadataFlags = mod$3.UnfurledMediaItemContentScanMetadataFlags;
 const UnfurledMediaItemFlags = mod$3.UnfurledMediaItemFlags;
 const UnfurledMediaItemLoadingState = mod$3.UnfurledMediaItemLoadingState;
 const UserFlags = mod$3.UserFlags;
@@ -32942,6 +33470,7 @@ var v10$6 = /*#__PURE__*/Object.freeze({
     ApplicationCommandPermissionType: ApplicationCommandPermissionType,
     ApplicationCommandType: ApplicationCommandType,
     ApplicationFlags: ApplicationFlags,
+    ApplicationIdentityProfileDynamicFieldType: ApplicationIdentityProfileDynamicFieldType,
     ApplicationIntegrationType: ApplicationIntegrationType,
     ApplicationRoleConnectionMetadataType: ApplicationRoleConnectionMetadataType,
     ApplicationWebhookEventStatus: ApplicationWebhookEventStatus,
@@ -32993,7 +33522,9 @@ var v10$6 = /*#__PURE__*/Object.freeze({
     InviteFlags: InviteFlags,
     InviteTargetType: InviteTargetType,
     InviteType: InviteType,
+    LobbyMemberFlags: LobbyMemberFlags,
     MembershipScreeningFieldType: MembershipScreeningFieldType,
+    MenuActionItemStyle: MenuActionItemStyle,
     MessageActivityType: MessageActivityType,
     MessageFlags: MessageFlags,
     MessageReferenceType: MessageReferenceType,
@@ -33024,6 +33555,7 @@ var v10$6 = /*#__PURE__*/Object.freeze({
     TextInputStyle: TextInputStyle,
     ThreadAutoArchiveDuration: ThreadAutoArchiveDuration,
     ThreadMemberFlags: ThreadMemberFlags,
+    UnfurledMediaItemContentScanMetadataFlags: UnfurledMediaItemContentScanMetadataFlags,
     UnfurledMediaItemFlags: UnfurledMediaItemFlags,
     UnfurledMediaItemLoadingState: UnfurledMediaItemLoadingState,
     UserFlags: UserFlags,
@@ -33177,6 +33709,7 @@ function requireCommon$1 () {
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["MaximumNumberOfWebhooksPerGuildReached"] = 30058] = "MaximumNumberOfWebhooksPerGuildReached";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["MaximumNumberOfChannelPermissionOverwritesReached"] = 30060] = "MaximumNumberOfChannelPermissionOverwritesReached";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["TheChannelsForThisGuildAreTooLarge"] = 30061] = "TheChannelsForThisGuildAreTooLarge";
+	    RESTJSONErrorCodes[RESTJSONErrorCodes["TargetUsersLimitForThisGuildReached"] = 30084] = "TargetUsersLimitForThisGuildReached";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["Unauthorized"] = 40001] = "Unauthorized";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["VerifyYourAccount"] = 40002] = "VerifyYourAccount";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["OpeningDirectMessagesTooFast"] = 40003] = "OpeningDirectMessagesTooFast";
@@ -33200,6 +33733,8 @@ function requireCommon$1 () {
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["TagRequiredToCreateAForumPostInThisChannel"] = 40067] = "TagRequiredToCreateAForumPostInThisChannel";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["AnEntitlementHasAlreadyBeenGrantedForThisResource"] = 40074] = "AnEntitlementHasAlreadyBeenGrantedForThisResource";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["ThisInteractionHasHitTheMaximumNumberOfFollowUpMessages"] = 40094] = "ThisInteractionHasHitTheMaximumNumberOfFollowUpMessages";
+	    RESTJSONErrorCodes[RESTJSONErrorCodes["TargetUsersAreAlreadyBeingProcessedForThisInvite"] = 40114] = "TargetUsersAreAlreadyBeingProcessedForThisInvite";
+	    RESTJSONErrorCodes[RESTJSONErrorCodes["TargetUsersFileHasNotBeenProcessed"] = 40115] = "TargetUsersFileHasNotBeenProcessed";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["CloudflareIsBlockingYourRequest"] = 40333] = "CloudflareIsBlockingYourRequest";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["MissingAccess"] = 50001] = "MissingAccess";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["InvalidAccountType"] = 50002] = "InvalidAccountType";
@@ -33279,6 +33814,7 @@ function requireCommon$1 () {
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["YouCannotSendVoiceMessagesInThisChannel"] = 50173] = "YouCannotSendVoiceMessagesInThisChannel";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["TheUserAccountMustFirstBeVerified"] = 50178] = "TheUserAccountMustFirstBeVerified";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["ProvidedFileDoesNotHaveAValidDuration"] = 50192] = "ProvidedFileDoesNotHaveAValidDuration";
+	    RESTJSONErrorCodes[RESTJSONErrorCodes["InviteIsExpired"] = 50270] = "InviteIsExpired";
 	    /**
 	     * @see {@link RESTJSONErrorCodes.CannotSendMessagesToThisUser} for a similar error code
 	     */
@@ -33297,6 +33833,8 @@ function requireCommon$1 () {
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["ThreadLocked"] = 160005] = "ThreadLocked";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["MaximumActiveThreads"] = 160006] = "MaximumActiveThreads";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["MaximumActiveAnnouncementThreads"] = 160007] = "MaximumActiveAnnouncementThreads";
+	    RESTJSONErrorCodes[RESTJSONErrorCodes["CannotReferenceAMessageWithoutPermissionToReadMessageHistory"] = 160009] = "CannotReferenceAMessageWithoutPermissionToReadMessageHistory";
+	    RESTJSONErrorCodes[RESTJSONErrorCodes["NSFWChannelMessageReferenceNotAllowed"] = 160010] = "NSFWChannelMessageReferenceNotAllowed";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["CannotForwardMessageWithUnreadableContent"] = 160014] = "CannotForwardMessageWithUnreadableContent";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["InvalidJSONForUploadedLottieFile"] = 170001] = "InvalidJSONForUploadedLottieFile";
 	    RESTJSONErrorCodes[RESTJSONErrorCodes["UploadedLottiesCannotContainRasterizedImages"] = 170002] = "UploadedLottiesCannotContainRasterizedImages";
@@ -33395,7 +33933,7 @@ function requireChannel () {
 	Object.defineProperty(channel, "__esModule", { value: true });
 	channel.ReactionType = void 0;
 	/**
-	 * @see {@link https://discord.com/developers/docs/resources/channel#get-reactions-reaction-types}
+	 * @see {@link https://discord.com/developers/docs/resources/message#get-reactions-reaction-types}
 	 */
 	var ReactionType;
 	(function (ReactionType) {
@@ -33615,6 +34153,20 @@ function requireV10$3 () {
 		    },
 		    /**
 		     * Route for:
+		     * - GET `/channels/{channel.id}/permissions/member/{user.id}`
+		     */
+		    channelPermissionsMember(channelId, userId) {
+		        return `/channels/${channelId}/permissions/member/${userId}`;
+		    },
+		    /**
+		     * Route for:
+		     * - GET `/channels/{channel.id}/permissions/role/{role.id}`
+		     */
+		    channelPermissionsRole(channelId, roleId) {
+		        return `/channels/${channelId}/permissions/role/${roleId}`;
+		    },
+		    /**
+		     * Route for:
 		     * - GET  `/channels/{channel.id}/invites`
 		     * - POST `/channels/{channel.id}/invites`
 		     */
@@ -33748,6 +34300,13 @@ function requireV10$3 () {
 		    },
 		    /**
 		     * Route for:
+		     * - GET `/guilds/{guild.id}/permissions/member/{user.id}`
+		     */
+		    guildPermissionsMember(guildId, userId) {
+		        return `/guilds/${guildId}/permissions/member/${userId}`;
+		    },
+		    /**
+		     * Route for:
 		     * - GET `/guilds/{guild.id}/members`
 		     */
 		    guildMembers(guildId) {
@@ -33826,6 +34385,13 @@ function requireV10$3 () {
 		     */
 		    guildRole(guildId, roleId) {
 		        return `/guilds/${guildId}/roles/${roleId}`;
+		    },
+		    /**
+		     * Route for:
+		     * - GET `/guilds/{guild.id}/permissions/role/{role.id}`
+		     */
+		    guildPermissionsRole(guildId, roleId) {
+		        return `/guilds/${guildId}/permissions/role/${roleId}`;
 		    },
 		    /**
 		     * Route for:
@@ -33914,6 +34480,28 @@ function requireV10$3 () {
 		     */
 		    inviteTargetUsers(code) {
 		        return `/invites/${code}/target-users`;
+		    },
+		    /**
+		     * Route for:
+		     * - PUT    `/invites/{invite.code}/target-users/{user.id}`
+		     * - DELETE `/invites/{invite.code}/target-users/{user.id}`
+		     */
+		    inviteTargetUser(code, userId) {
+		        return `/invites/${code}/target-users/${userId}`;
+		    },
+		    /**
+		     * Route for:
+		     * - POST `/invites/{invite.code}/target-users/bulk-add`
+		     */
+		    inviteTargetUsersBulkAdd(code) {
+		        return `/invites/${code}/target-users/bulk-add`;
+		    },
+		    /**
+		     * Route for:
+		     * - POST `/invites/{invite.code}/target-users/bulk-delete`
+		     */
+		    inviteTargetUsersBulkDelete(code) {
+		        return `/invites/${code}/target-users/bulk-delete`;
 		    },
 		    /**
 		     * Route for:
@@ -34245,6 +34833,9 @@ function requireV10$3 () {
 		     * Route for:
 		     * - GET `/applications/{application.id}/guilds/{guild.id}/commands/permissions`
 		     * - PUT `/applications/{application.id}/guilds/{guild.id}/commands/permissions`
+		     *
+		     * @remarks The PUT endpoint has been disabled with updates to command permissions (Permissions v2).
+		     * Use {@link Routes.applicationCommandPermissions} to edit each application command's permissions instead.
 		     */
 		    guildApplicationCommandsPermissions(applicationId, guildId) {
 		        return `/applications/${applicationId}/guilds/${guildId}/commands/permissions`;
@@ -34481,6 +35072,104 @@ function requireV10$3 () {
 		    guildSoundboardSound(guildId, soundId) {
 		        return `/guilds/${guildId}/soundboard-sounds/${soundId}`;
 		    },
+		    /**
+		     * Routes for:
+		     * - GET `/applications/{application.id}/users/{user.id}/identities/{provider_issued_user_id}/profile`
+		     * - PATCH `/applications/{application.id}/users/{user.id}/identities/{provider_issued_user_id}/profile`
+		     */
+		    applicationUserIdentityProfile(applicationId, userId, providerIssuedUserId) {
+		        return `/applications/${applicationId}/users/${userId}/identities/${providerIssuedUserId}/profile`;
+		    },
+		    /**
+		     * Route for:
+		     * - GET `/users/{user.id}/application-identities/{application.id}`
+		     */
+		    userApplicationIdentities(userId, applicationId) {
+		        return `/users/${userId}/application-identities/${applicationId}`;
+		    },
+		    /**
+		     * Route for:
+		     * - GET `/applications/{application.id}/application-identities/{provider_type}/{provider_issued_user_id}`
+		     */
+		    applicationIdentities(applicationId, providerType, providerIssuedUserId) {
+		        return `/applications/${applicationId}/application-identities/${providerType}/${providerIssuedUserId}`;
+		    },
+		    /**
+		     * Route for:
+		     * - POST `/users/{user.id}/application-identities/{application.id}/{provider_type}/{provider_issued_user_id}/delete`
+		     */
+		    userApplicationIdentityDelete(userId, applicationId, providerType, providerIssuedUserId) {
+		        return `/users/${userId}/application-identities/${applicationId}/${providerType}/${providerIssuedUserId}/delete`;
+		    },
+		    /**
+		     * Route for:
+		     * - POST `/lobbies`
+		     * - PUT  `/lobbies`
+		     */
+		    lobbies() {
+		        return '/lobbies';
+		    },
+		    /**
+		     * Route for:
+		     * - GET    `/lobbies/{lobby.id}`
+		     * - PATCH  `/lobbies/{lobby.id}`
+		     * - DELETE `/lobbies/{lobby.id}`
+		     */
+		    lobby(lobbyId) {
+		        return `/lobbies/${lobbyId}`;
+		    },
+		    /**
+		     * Route for:
+		     * - PUT    `/lobbies/{lobby.id}/members/{user.id}`
+		     * - DELETE `/lobbies/{lobby.id}/members/@me`
+		     * - DELETE `/lobbies/{lobby.id}/members/{user.id}`
+		     *
+		     * @param lobbyId - The lobby ID
+		     * @param userId - The user ID, defaulted to `@me`
+		     */
+		    lobbyMember(lobbyId, userId = '@me') {
+		        return `/lobbies/${lobbyId}/members/${userId}`;
+		    },
+		    /**
+		     * Route for:
+		     * - POST `/lobbies/{lobby.id}/members/bulk`
+		     */
+		    lobbyMembersBulk(lobbyId) {
+		        return `/lobbies/${lobbyId}/members/bulk`;
+		    },
+		    /**
+		     * Route for:
+		     * - POST `/lobbies/{lobby.id}/members/@me/invites`
+		     * - POST `/lobbies/{lobby.id}/members/{user.id}/invites`
+		     *
+		     * @param lobbyId - The lobby ID
+		     * @param userId - The user ID, defaulted to `@me`
+		     */
+		    lobbyMemberInvites(lobbyId, userId = '@me') {
+		        return `/lobbies/${lobbyId}/members/${userId}/invites`;
+		    },
+		    /**
+		     * Route for:
+		     * - PATCH `/lobbies/{lobby.id}/channel-linking`
+		     */
+		    lobbyChannelLinking(lobbyId) {
+		        return `/lobbies/${lobbyId}/channel-linking`;
+		    },
+		    /**
+		     * Route for:
+		     * - GET  `/lobbies/{lobby.id}/messages`
+		     * - POST `/lobbies/{lobby.id}/messages`
+		     */
+		    lobbyMessages(lobbyId) {
+		        return `/lobbies/${lobbyId}/messages`;
+		    },
+		    /**
+		     * Route for:
+		     * - PUT `/lobbies/{lobby.id}/messages/{message.id}/moderation-metadata`
+		     */
+		    lobbyMessageModerationMetadata(lobbyId, messageId) {
+		        return `/lobbies/${lobbyId}/messages/${messageId}/moderation-metadata`;
+		    },
 		};
 		for (const [key, fn] of Object.entries(exports.Routes)) {
 		    exports.Routes[key] = ((...args) => {
@@ -34692,9 +35381,14 @@ function requireV10$3 () {
 		    },
 		    /**
 		     * Route for:
-		     * - GET `/stickers/{sticker.id}.{png|json}`
+		     * - GET `/stickers/{sticker.id}.{png|json|gif}`
 		     *
 		     * This route supports the extensions: PNG, Lottie, GIF
+		     *
+		     * @remarks
+		     * Sticker GIFs do not use the CDN base URL, and can be accessed at {@link RouteBases.media}
+		     * (`https://media.discordapp.net/stickers/{sticker.id}.gif`)
+		     * @see {@link https://docs.discord.com/developers/reference#image-formatting-cdn-endpoints}
 		     */
 		    sticker(stickerId, format) {
 		        return `/stickers/${stickerId}.${format}`;
@@ -34779,6 +35473,14 @@ function requireV10$3 () {
 		     * @see {@link https://tools.ietf.org/html/rfc7009}
 		     */
 		    tokenRevocationURL: `${exports.RouteBases.api}${exports.Routes.oauth2TokenRevocation()}`,
+		    /**
+		     * @see {@link https://www.rfc-editor.org/rfc/rfc8414}
+		     */
+		    authorizationServerMetadataURL: 'https://discord.com/.well-known/oauth-authorization-server',
+		    /**
+		     * @see {@link https://openid.net/specs/openid-connect-discovery-1_0.html}
+		     */
+		    openIDConfigurationURL: 'https://discord.com/.well-known/openid-configuration',
 		};
 		// Freeze OAuth2 route object
 		Object.freeze(exports.OAuth2Routes);
@@ -34834,7 +35536,7 @@ function requireCommon () {
 	if (hasRequiredCommon) return common;
 	hasRequiredCommon = 1;
 	Object.defineProperty(common, "__esModule", { value: true });
-	common.RPCCloseEventCodes = common.RPCErrorCodes = common.RelationshipType = common.VoiceConnectionStates = common.RPCVoiceShortcutKeyComboKeyType = common.RPCVoiceSettingsModeType = common.RPCDeviceType = void 0;
+	common.RPCOpcodes = common.RPCCloseEventCodes = common.RPCErrorCodes = common.RelationshipType = common.VoiceConnectionStates = common.RPCVoiceShortcutKeyComboKeyType = common.RPCVoiceSettingsModeType = common.RPCDeviceType = void 0;
 	var RPCDeviceType;
 	(function (RPCDeviceType) {
 	    RPCDeviceType["AudioInput"] = "audioinput";
@@ -34900,7 +35602,7 @@ function requireCommon () {
 	    VoiceConnectionStates["IceChecking"] = "ICE_CHECKING";
 	})(VoiceConnectionStates || (common.VoiceConnectionStates = VoiceConnectionStates = {}));
 	/**
-	 * @unstable
+	 * @see {@link https://docs.discord.com/developers/topics/rpc#relationshipupdate-relationship-types}
 	 */
 	var RelationshipType;
 	(function (RelationshipType) {
@@ -35071,6 +35773,32 @@ function requireCommon () {
 	     */
 	    RPCCloseEventCodes[RPCCloseEventCodes["InvalidEncoding"] = 4005] = "InvalidEncoding";
 	})(RPCCloseEventCodes || (common.RPCCloseEventCodes = RPCCloseEventCodes = {}));
+	/**
+	 * @see {@link https://docs.discord.com/developers/topics/rpc#handshake-payload}
+	 */
+	var RPCOpcodes;
+	(function (RPCOpcodes) {
+	    /**
+	     * Sent by the client to initiate the connection.
+	     */
+	    RPCOpcodes[RPCOpcodes["Handshake"] = 0] = "Handshake";
+	    /**
+	     * Used for all standard RPC commands and events.
+	     */
+	    RPCOpcodes[RPCOpcodes["Frame"] = 1] = "Frame";
+	    /**
+	     * Sent by either side to close the connection.
+	     */
+	    RPCOpcodes[RPCOpcodes["Close"] = 2] = "Close";
+	    /**
+	     * Sent to check if the connection is alive.
+	     */
+	    RPCOpcodes[RPCOpcodes["Ping"] = 3] = "Ping";
+	    /**
+	     * Response to a `PING`.
+	     */
+	    RPCOpcodes[RPCOpcodes["Pong"] = 4] = "Pong";
+	})(RPCOpcodes || (common.RPCOpcodes = RPCOpcodes = {}));
 	
 	return common;
 }
@@ -35353,7 +36081,10 @@ function requireV10$2 () {
 		    RPCEvents["OverlayUpdate"] = "OVERLAY_UPDATE";
 		    RPCEvents["Ready"] = "READY";
 		    /**
-		     * @unstable
+		     * This event requires the `relationships_read` {@link https://docs.discord.com/developers/topics/oauth2#shared-resources-oauth2-scopes | OAuth2 scope}.
+		     * When a relationship is removed, `type` will be `0` (`NONE`).
+		     *
+		     * @see {@link https://docs.discord.com/developers/topics/rpc#relationshipupdate}
 		     */
 		    RPCEvents["RelationshipUpdate"] = "RELATIONSHIP_UPDATE";
 		    RPCEvents["SpeakingStart"] = "SPEAKING_START";
@@ -35391,6 +36122,7 @@ const RPCCommands = mod$1.RPCCommands;
 const RPCDeviceType = mod$1.RPCDeviceType;
 const RPCErrorCodes = mod$1.RPCErrorCodes;
 const RPCEvents = mod$1.RPCEvents;
+const RPCOpcodes = mod$1.RPCOpcodes;
 const RPCVersion = mod$1.RPCVersion;
 const RPCVoiceSettingsModeType = mod$1.RPCVoiceSettingsModeType;
 const RPCVoiceShortcutKeyComboKeyType = mod$1.RPCVoiceShortcutKeyComboKeyType;
@@ -35404,6 +36136,7 @@ var v10$2 = /*#__PURE__*/Object.freeze({
     RPCDeviceType: RPCDeviceType,
     RPCErrorCodes: RPCErrorCodes,
     RPCEvents: RPCEvents,
+    RPCOpcodes: RPCOpcodes,
     RPCVersion: RPCVersion,
     RPCVoiceSettingsModeType: RPCVoiceSettingsModeType,
     RPCVoiceShortcutKeyComboKeyType: RPCVoiceShortcutKeyComboKeyType,
@@ -44152,6 +44885,118 @@ function requireBitField () {
 	return BitField_1;
 }
 
+var PermissionsBitField_1;
+var hasRequiredPermissionsBitField;
+
+function requirePermissionsBitField () {
+	if (hasRequiredPermissionsBitField) return PermissionsBitField_1;
+	hasRequiredPermissionsBitField = 1;
+
+	const { PermissionFlagsBits } = requireV10();
+	const BitField = requireBitField();
+
+	/**
+	 * Data structure that makes it easy to interact with a permission bitfield. All {@link GuildMember}s have a set of
+	 * permissions in their guild, and each channel in the guild may also have {@link PermissionOverwrites} for the member
+	 * that override their default permissions.
+	 * @extends {BitField}
+	 */
+	class PermissionsBitField extends BitField {
+	  /**
+	   * Numeric permission flags.
+	   * @type {PermissionFlagsBits}
+	   * @memberof PermissionsBitField
+	   * @see {@link https://discord.com/developers/docs/topics/permissions#permissions-bitwise-permission-flags}
+	   */
+	  static Flags = PermissionFlagsBits;
+
+	  /**
+	   * Bitfield representing every permission combined
+	   * @type {bigint}
+	   * @memberof PermissionsBitField
+	   */
+	  static All = Object.values(PermissionFlagsBits).reduce((all, p) => all | p, 0n);
+
+	  /**
+	   * Bitfield representing the default permissions for users
+	   * @type {bigint}
+	   * @memberof PermissionsBitField
+	   */
+	  static Default = BigInt(104324673);
+
+	  /**
+	   * Bitfield representing the permissions required for moderators of stage channels
+	   * @type {bigint}
+	   * @memberof PermissionsBitField
+	   */
+	  static StageModerator =
+	    PermissionFlagsBits.ManageChannels | PermissionFlagsBits.MuteMembers | PermissionFlagsBits.MoveMembers;
+
+	  /**
+	   * @type {bigint}
+	   * @memberof PermissionsBitField
+	   * @private
+	   */
+	  static DefaultBit = BigInt(0);
+
+	  /**
+	   * Bitfield of the packed bits
+	   * @type {bigint}
+	   * @name PermissionsBitField#bitfield
+	   */
+
+	  /**
+	   * Data that can be resolved to give a permission number. This can be:
+	   * * A string (see {@link PermissionsBitField.Flags})
+	   * * A permission number
+	   * * An instance of {@link PermissionsBitField}
+	   * * An Array of PermissionResolvable
+	   * @typedef {string|bigint|PermissionsBitField|PermissionResolvable[]} PermissionResolvable
+	   */
+
+	  /**
+	   * Gets all given bits that are missing from the bitfield.
+	   * @param {BitFieldResolvable} bits Bit(s) to check for
+	   * @param {boolean} [checkAdmin=true] Whether to allow the administrator permission to override
+	   * @returns {string[]}
+	   */
+	  missing(bits, checkAdmin = true) {
+	    return checkAdmin && this.has(PermissionFlagsBits.Administrator) ? [] : super.missing(bits);
+	  }
+
+	  /**
+	   * Checks whether the bitfield has a permission, or any of multiple permissions.
+	   * @param {PermissionResolvable} permission Permission(s) to check for
+	   * @param {boolean} [checkAdmin=true] Whether to allow the administrator permission to override
+	   * @returns {boolean}
+	   */
+	  any(permission, checkAdmin = true) {
+	    return (checkAdmin && super.has(PermissionFlagsBits.Administrator)) || super.any(permission);
+	  }
+
+	  /**
+	   * Checks whether the bitfield has a permission, or multiple permissions.
+	   * @param {PermissionResolvable} permission Permission(s) to check for
+	   * @param {boolean} [checkAdmin=true] Whether to allow the administrator permission to override
+	   * @returns {boolean}
+	   */
+	  has(permission, checkAdmin = true) {
+	    return (checkAdmin && super.has(PermissionFlagsBits.Administrator)) || super.has(permission);
+	  }
+
+	  /**
+	   * Gets an {@link Array} of bitfield names based on the permissions available.
+	   * @returns {string[]}
+	   */
+	  toArray() {
+	    return super.toArray(false);
+	  }
+	}
+
+	PermissionsBitField_1 = PermissionsBitField;
+	return PermissionsBitField_1;
+}
+
 var AttachmentFlagsBitField_1;
 var hasRequiredAttachmentFlagsBitField;
 
@@ -45285,6 +46130,23 @@ function requireBaseChannel () {
 	     * @type {Snowflake}
 	     */
 	    this.id = data.id;
+
+	    /**
+	     * The computed permissions of the user who invoked the interaction in this channel, including overwrites.
+	     * <info>This is only present on channels received through an interaction's resolved data.</info>
+	     *
+	     * @type {?Readonly<PermissionsBitField>}
+	     */
+	    this.permissions ??= null;
+
+	    /**
+	     * The computed permissions of the application in this channel, including overwrites.
+	     * <info>This is only present on channels received through an interaction's resolved data, and only when the
+	     * application's bot user is in the guild.</info>
+	     *
+	     * @type {?Readonly<PermissionsBitField>}
+	     */
+	    this.appPermissions ??= null;
 	  }
 
 	  /**
@@ -45597,116 +46459,166 @@ function requireCachedManager () {
 
 var Role = {};
 
-var PermissionsBitField_1;
-var hasRequiredPermissionsBitField;
+var BaseRole_1;
+var hasRequiredBaseRole;
 
-function requirePermissionsBitField () {
-	if (hasRequiredPermissionsBitField) return PermissionsBitField_1;
-	hasRequiredPermissionsBitField = 1;
+function requireBaseRole () {
+	if (hasRequiredBaseRole) return BaseRole_1;
+	hasRequiredBaseRole = 1;
 
-	const { PermissionFlagsBits } = requireV10();
-	const BitField = requireBitField();
+	const { roleMention } = requireDist$3();
+	const { DiscordSnowflake } = /*@__PURE__*/ requireCjs$2();
+	const Base = requireBase();
 
 	/**
-	 * Data structure that makes it easy to interact with a permission bitfield. All {@link GuildMember}s have a set of
-	 * permissions in their guild, and each channel in the guild may also have {@link PermissionOverwrites} for the member
-	 * that override their default permissions.
-	 * @extends {BitField}
+	 * The base role class.
+	 *
+	 * @extends {Base}
 	 */
-	class PermissionsBitField extends BitField {
-	  /**
-	   * Numeric permission flags.
-	   * @type {PermissionFlagsBits}
-	   * @memberof PermissionsBitField
-	   * @see {@link https://discord.com/developers/docs/topics/permissions#permissions-bitwise-permission-flags}
-	   */
-	  static Flags = PermissionFlagsBits;
+	class BaseRole extends Base {
+	  constructor(client, data) {
+	    super(client);
 
-	  /**
-	   * Bitfield representing every permission combined
-	   * @type {bigint}
-	   * @memberof PermissionsBitField
-	   */
-	  static All = Object.values(PermissionFlagsBits).reduce((all, p) => all | p, 0n);
+	    /**
+	     * The icon hash of the role
+	     *
+	     * @type {?string}
+	     */
+	    this.icon = null;
 
-	  /**
-	   * Bitfield representing the default permissions for users
-	   * @type {bigint}
-	   * @memberof PermissionsBitField
-	   */
-	  static Default = BigInt(104324673);
+	    /**
+	     * The unicode emoji for the role
+	     *
+	     * @type {?string}
+	     */
+	    this.unicodeEmoji = null;
 
-	  /**
-	   * Bitfield representing the permissions required for moderators of stage channels
-	   * @type {bigint}
-	   * @memberof PermissionsBitField
-	   */
-	  static StageModerator =
-	    PermissionFlagsBits.ManageChannels | PermissionFlagsBits.MuteMembers | PermissionFlagsBits.MoveMembers;
+	    this._patch(data);
+	  }
 
-	  /**
-	   * @type {bigint}
-	   * @memberof PermissionsBitField
-	   * @private
-	   */
-	  static DefaultBit = BigInt(0);
+	  _patch(data) {
+	    /**
+	     * The role's id (unique to the guild it is part of)
+	     *
+	     * @type {Snowflake}
+	     */
+	    this.id = data.id;
+	    if ('name' in data) {
+	      /**
+	       * The name of the role
+	       *
+	       * @type {string}
+	       */
+	      this.name = data.name;
+	    }
 
-	  /**
-	   * Bitfield of the packed bits
-	   * @type {bigint}
-	   * @name PermissionsBitField#bitfield
-	   */
+	    if ('color' in data) {
+	      /**
+	       * The base 10 color of the role
+	       *
+	       * @type {number}
+	       * @deprecated Use {@link BaseRole#colors} instead.
+	       */
+	      this.color = data.color;
+	    }
 
-	  /**
-	   * Data that can be resolved to give a permission number. This can be:
-	   * * A string (see {@link PermissionsBitField.Flags})
-	   * * A permission number
-	   * * An instance of {@link PermissionsBitField}
-	   * * An Array of PermissionResolvable
-	   * @typedef {string|bigint|PermissionsBitField|PermissionResolvable[]} PermissionResolvable
-	   */
+	    /**
+	     * @typedef {Object} RoleColors
+	     * @property {number} primaryColor The primary color of the role
+	     * @property {?number} secondaryColor The secondary color of the role.
+	     * This will make the role a gradient between the other provided colors
+	     * @property {?number} tertiaryColor The tertiary color of the role.
+	     * When sending `tertiaryColor` the API enforces the role color to be a holographic style
+	     * with values of `primaryColor = 11127295`, `secondaryColor = 16759788`, and `tertiaryColor = 16761760`.
+	     * These values are available as a constant: `Constants.HolographicStyle`
+	     */
 
-	  /**
-	   * Gets all given bits that are missing from the bitfield.
-	   * @param {BitFieldResolvable} bits Bit(s) to check for
-	   * @param {boolean} [checkAdmin=true] Whether to allow the administrator permission to override
-	   * @returns {string[]}
-	   */
-	  missing(bits, checkAdmin = true) {
-	    return checkAdmin && this.has(PermissionFlagsBits.Administrator) ? [] : super.missing(bits);
+	    if ('colors' in data) {
+	      /**
+	       * The colors of the role
+	       *
+	       * @type {RoleColors}
+	       */
+	      this.colors = {
+	        primaryColor: data.colors.primary_color,
+	        secondaryColor: data.colors.secondary_color,
+	        tertiaryColor: data.colors.tertiary_color,
+	      };
+	    }
+
+	    if ('position' in data) {
+	      /**
+	       * The raw position of the role from the API
+	       *
+	       * @type {number}
+	       */
+	      this.rawPosition = data.position;
+	    }
+
+	    if ('icon' in data) this.icon = data.icon;
+
+	    if ('unicode_emoji' in data) this.unicodeEmoji = data.unicode_emoji;
 	  }
 
 	  /**
-	   * Checks whether the bitfield has a permission, or any of multiple permissions.
-	   * @param {PermissionResolvable} permission Permission(s) to check for
-	   * @param {boolean} [checkAdmin=true] Whether to allow the administrator permission to override
-	   * @returns {boolean}
+	   * The timestamp the role was created at
+	   *
+	   * @type {number}
+	   * @readonly
 	   */
-	  any(permission, checkAdmin = true) {
-	    return (checkAdmin && super.has(PermissionFlagsBits.Administrator)) || super.any(permission);
+	  get createdTimestamp() {
+	    return DiscordSnowflake.timestampFrom(this.id);
 	  }
 
 	  /**
-	   * Checks whether the bitfield has a permission, or multiple permissions.
-	   * @param {PermissionResolvable} permission Permission(s) to check for
-	   * @param {boolean} [checkAdmin=true] Whether to allow the administrator permission to override
-	   * @returns {boolean}
+	   * The time the role was created at
+	   *
+	   * @type {Date}
+	   * @readonly
 	   */
-	  has(permission, checkAdmin = true) {
-	    return (checkAdmin && super.has(PermissionFlagsBits.Administrator)) || super.has(permission);
+	  get createdAt() {
+	    return new Date(this.createdTimestamp);
 	  }
 
 	  /**
-	   * Gets an {@link Array} of bitfield names based on the permissions available.
-	   * @returns {string[]}
+	   * The hexadecimal version of the role color, with a leading hashtag
+	   *
+	   * @type {string}
+	   * @readonly
 	   */
-	  toArray() {
-	    return super.toArray(false);
+	  get hexColor() {
+	    return `#${this.colors.primaryColor.toString(16).padStart(6, '0')}`;
+	  }
+
+	  /**
+	   * A link to the role's icon
+	   *
+	   * @param {ImageURLOptions} [options={}] Options for the image URL
+	   * @returns {?string}
+	   */
+	  iconURL(options = {}) {
+	    return this.icon && this.client.rest.cdn.roleIcon(this.id, this.icon, options);
+	  }
+
+	  /**
+	   * When concatenated with a string, this automatically returns the role's mention instead of the Role object.
+	   *
+	   * @returns {string}
+	   * @example
+	   * // Logs: Role: <@&123456789012345678>
+	   * console.log(`Role: ${role}`);
+	   */
+	  toString() {
+	    return roleMention(this.id);
+	  }
+
+	  toJSON() {
+	    return super.toJSON({ createdTimestamp: true });
 	  }
 	}
 
-	PermissionsBitField_1 = PermissionsBitField;
-	return PermissionsBitField_1;
+	BaseRole_1 = BaseRole;
+	return BaseRole_1;
 }
 
 var RoleFlagsBitField_1;
@@ -45749,90 +46661,29 @@ function requireRole () {
 	if (hasRequiredRole) return Role;
 	hasRequiredRole = 1;
 
-	const { roleMention } = requireDist$3();
-	const { DiscordSnowflake } = /*@__PURE__*/ requireCjs$2();
 	const { PermissionFlagsBits } = requireV10();
-	const Base = requireBase();
+	const BaseRole = requireBaseRole();
 	const { DiscordjsError, ErrorCodes } = requireErrors();
 	const PermissionsBitField = requirePermissionsBitField();
 	const RoleFlagsBitField = requireRoleFlagsBitField();
 
 	/**
 	 * Represents a role on Discord.
-	 * @extends {Base}
+	 * @extends {BaseRole}
 	 */
-	let Role$1 = class Role extends Base {
+	let Role$1 = class Role extends BaseRole {
 	  constructor(client, data, guild) {
-	    super(client);
+	    super(client, data);
 
 	    /**
 	     * The guild that the role belongs to
 	     * @type {Guild}
 	     */
 	    this.guild = guild;
-
-	    /**
-	     * The icon hash of the role
-	     * @type {?string}
-	     */
-	    this.icon = null;
-
-	    /**
-	     * The unicode emoji for the role
-	     * @type {?string}
-	     */
-	    this.unicodeEmoji = null;
-
-	    this._patch(data);
 	  }
 
 	  _patch(data) {
-	    /**
-	     * The role's id (unique to the guild it is part of)
-	     * @type {Snowflake}
-	     */
-	    this.id = data.id;
-	    if ('name' in data) {
-	      /**
-	       * The name of the role
-	       * @type {string}
-	       */
-	      this.name = data.name;
-	    }
-
-	    if ('color' in data) {
-	      /**
-	       * The base 10 color of the role
-	       *
-	       * @type {number}
-	       * @deprecated Use {@link Role#colors} instead.
-	       */
-	      this.color = data.color;
-	    }
-
-	    /**
-	     * @typedef {Object} RoleColors
-	     * @property {number} primaryColor The primary color of the role
-	     * @property {?number} secondaryColor The secondary color of the role.
-	     * This will make the role a gradient between the other provided colors
-	     * @property {?number} tertiaryColor The tertiary color of the role.
-	     * When sending `tertiaryColor` the API enforces the role color to be a holographic style
-	     * with values of `primaryColor = 11127295`, `secondaryColor = 16759788`, and `tertiaryColor = 16761760`.
-	     * These values are available as a constant: `Constants.HolographicStyle`
-	     */
-
-	    if ('colors' in data) {
-	      /**
-	       * The colors of the role
-	       *
-	       * @type {RoleColors}
-	       */
-	      this.colors = {
-	        primaryColor: data.colors.primary_color,
-	        secondaryColor: data.colors.secondary_color,
-	        tertiaryColor: data.colors.tertiary_color,
-	      };
-	    }
+	    super._patch(data);
 
 	    if ('hoist' in data) {
 	      /**
@@ -45840,14 +46691,6 @@ function requireRole () {
 	       * @type {boolean}
 	       */
 	      this.hoist = data.hoist;
-	    }
-
-	    if ('position' in data) {
-	      /**
-	       * The raw position of the role from the API
-	       * @type {number}
-	       */
-	      this.rawPosition = data.position;
 	    }
 
 	    if ('permissions' in data) {
@@ -45873,10 +46716,6 @@ function requireRole () {
 	       */
 	      this.mentionable = data.mentionable;
 	    }
-
-	    if ('icon' in data) this.icon = data.icon;
-
-	    if ('unicode_emoji' in data) this.unicodeEmoji = data.unicode_emoji;
 
 	    if ('flags' in data) {
 	      /**
@@ -45919,33 +46758,6 @@ function requireRole () {
 	        this.tags.guildConnections = true;
 	      }
 	    }
-	  }
-
-	  /**
-	   * The timestamp the role was created at
-	   * @type {number}
-	   * @readonly
-	   */
-	  get createdTimestamp() {
-	    return DiscordSnowflake.timestampFrom(this.id);
-	  }
-
-	  /**
-	   * The time the role was created at
-	   * @type {Date}
-	   * @readonly
-	   */
-	  get createdAt() {
-	    return new Date(this.createdTimestamp);
-	  }
-
-	  /**
-	   * The hexadecimal version of the role color, with a leading hashtag
-	   * @type {string}
-	   * @readonly
-	   */
-	  get hexColor() {
-	    return `#${this.colors.primaryColor.toString(16).padStart(6, '0')}`;
 	  }
 
 	  /**
@@ -46212,15 +47024,6 @@ function requireRole () {
 	  }
 
 	  /**
-	   * A link to the role's icon
-	   * @param {ImageURLOptions} [options={}] Options for the image URL
-	   * @returns {?string}
-	   */
-	  iconURL(options = {}) {
-	    return this.icon && this.client.rest.cdn.roleIcon(this.id, this.icon, options);
-	  }
-
-	  /**
 	   * Whether this role equals another role. It compares all properties, so for most operations
 	   * it is advisable to just compare `role.id === role2.id` as it is much faster and is often
 	   * what most users need.
@@ -46253,12 +47056,12 @@ function requireRole () {
 	   */
 	  toString() {
 	    if (this.id === this.guild.id) return '@everyone';
-	    return roleMention(this.id);
+	    return super.toString();
 	  }
 
 	  toJSON() {
 	    return {
-	      ...super.toJSON({ createdTimestamp: true }),
+	      ...super.toJSON(),
 	      permissions: this.permissions.toJSON(),
 	    };
 	  }
@@ -47246,6 +48049,7 @@ function requireUtil () {
 	const { ChannelType, RouteBases, Routes } = requireV10();
 	const { fetch } = requireUndici();
 	const Colors = requireColors();
+	const PermissionsBitField = requirePermissionsBitField();
 	const { DiscordjsError, DiscordjsRangeError, DiscordjsTypeError, ErrorCodes } = requireErrors();
 	const isObject = d => typeof d === 'object' && d !== null;
 
@@ -47673,6 +48477,27 @@ function requireUtil () {
 	 */
 
 	/**
+	 * Resolves a channel from an interaction's resolved data.
+	 * The cached channel is patched without the permissions of the user who invoked the interaction, as those are specific
+	 * to the interaction. They are set on a clone of the channel owned by the interaction instead.
+	 * @param {Client} client The client
+	 * @param {?Guild} guild The guild the interaction was received in
+	 * @param {APIInteractionDataResolvedChannel} apiChannel The received channel
+	 * @returns {BaseChannel|APIInteractionDataResolvedChannel}
+	 * @private
+	 */
+	function resolveInteractionChannel(client, guild, apiChannel) {
+	  const { permissions, app_permissions, ...data } = apiChannel;
+	  const cachedChannel = client.channels._add(data, guild);
+	  if (!cachedChannel) return apiChannel;
+
+	  const channel = cachedChannel._clone();
+	  channel.permissions = permissions === undefined ? null : new PermissionsBitField(permissions).freeze();
+	  channel.appPermissions = app_permissions === undefined ? null : new PermissionsBitField(app_permissions).freeze();
+	  return channel;
+	}
+
+	/**
 	 * Transforms the resolved data received from the API.
 	 * @param {SupportingInteractionResolvedData} supportingData Data to support the transformation
 	 * @param {APIInteractionDataResolved} [data] The received resolved objects
@@ -47710,7 +48535,7 @@ function requireUtil () {
 	  if (channels) {
 	    result.channels = new Collection();
 	    for (const apiChannel of Object.values(channels)) {
-	      result.channels.set(apiChannel.id, client.channels._add(apiChannel, guild) ?? apiChannel);
+	      result.channels.set(apiChannel.id, resolveInteractionChannel(client, guild, apiChannel));
 	    }
 	  }
 
@@ -47786,6 +48611,7 @@ function requireUtil () {
 	  cleanContent,
 	  cleanCodeBlockContent,
 	  parseWebhookURL,
+	  resolveInteractionChannel,
 	  transformResolved,
 	  resolveSKUId,
 	  emitDeprecationWarningForUserFetchFlags,
@@ -47999,6 +48825,24 @@ function requireTransformers () {
 	  };
 	}
 
+	/**
+	 * Transforms API invite target users job status
+	 *
+	 * @param {RESTGetAPIInviteTargetUsersJobStatusResult} job The job status to transform
+	 * @returns {TargetUsersJobStatusForInvite}
+	 * @ignore
+	 */
+	function _transformAPIInviteTargetUsersJobStatus(job) {
+	  return {
+	    status: job.status,
+	    totalUsers: job.total_users,
+	    processedUsers: job.processed_users,
+	    createdAt: job.created_at ? new Date(job.created_at) : null,
+	    completedAt: job.completed_at ? new Date(job.completed_at) : null,
+	    errorMessage: job.error_message ?? null,
+	  };
+	}
+
 	Transformers = {
 	  toSnakeCase,
 	  _transformAPIAutoModerationAction,
@@ -48006,11 +48850,12 @@ function requireTransformers () {
 	  _transformGuildScheduledEventRecurrenceRule,
 	  _transformAPIIncidentsData,
 	  _transformCollectibles,
+	  _transformAPIInviteTargetUsersJobStatus,
 	};
 	return Transformers;
 }
 
-var version = "14.27.0";
+var version = "14.28.1";
 var require$$40 = {
 	version: version};
 
@@ -49567,6 +50412,256 @@ function requireMessageCollector () {
 	return MessageCollector_1;
 }
 
+var GuildTemplate_1;
+var hasRequiredGuildTemplate;
+
+function requireGuildTemplate () {
+	if (hasRequiredGuildTemplate) return GuildTemplate_1;
+	hasRequiredGuildTemplate = 1;
+
+	const { setTimeout, clearTimeout } = require$$1$7;
+	const { RouteBases, Routes } = requireV10();
+	const Base = requireBase();
+	const { resolveImage } = requireDataResolver();
+	const Events = requireEvents();
+
+	/**
+	 * Represents the template for a guild.
+	 * @extends {Base}
+	 */
+	class GuildTemplate extends Base {
+	  /**
+	   * A regular expression that matches guild template links.
+	   * The `code` group property is present on the `exec()` result of this expression.
+	   * @type {RegExp}
+	   * @memberof GuildTemplate
+	   */
+	  static GuildTemplatesPattern = /discord(?:app)?\.(?:com\/template|new)\/(?<code>[\w-]{2,255})/i;
+
+	  constructor(client, data) {
+	    super(client);
+	    this._patch(data);
+	  }
+
+	  _patch(data) {
+	    if ('code' in data) {
+	      /**
+	       * The unique code of this template
+	       * @type {string}
+	       */
+	      this.code = data.code;
+	    }
+
+	    if ('name' in data) {
+	      /**
+	       * The name of this template
+	       * @type {string}
+	       */
+	      this.name = data.name;
+	    }
+
+	    if ('description' in data) {
+	      /**
+	       * The description of this template
+	       * @type {?string}
+	       */
+	      this.description = data.description;
+	    }
+
+	    if ('usage_count' in data) {
+	      /**
+	       * The amount of times this template has been used
+	       * @type {number}
+	       */
+	      this.usageCount = data.usage_count;
+	    }
+
+	    if ('creator_id' in data) {
+	      /**
+	       * The id of the user that created this template
+	       * @type {Snowflake}
+	       */
+	      this.creatorId = data.creator_id;
+	    }
+
+	    if ('creator' in data) {
+	      /**
+	       * The user that created this template
+	       * @type {User}
+	       */
+	      this.creator = this.client.users._add(data.creator);
+	    }
+
+	    if ('created_at' in data) {
+	      /**
+	       * The timestamp of when this template was created at
+	       * @type {number}
+	       */
+	      this.createdTimestamp = Date.parse(data.created_at);
+	    }
+
+	    if ('updated_at' in data) {
+	      /**
+	       * The timestamp of when this template was last synced to the guild
+	       * @type {number}
+	       */
+	      this.updatedTimestamp = Date.parse(data.updated_at);
+	    }
+
+	    if ('source_guild_id' in data) {
+	      /**
+	       * The id of the guild that this template belongs to
+	       * @type {Snowflake}
+	       */
+	      this.guildId = data.source_guild_id;
+	    }
+
+	    if ('serialized_source_guild' in data) {
+	      /**
+	       * The data of the guild that this template would create
+	       * @type {APIGuild}
+	       */
+	      this.serializedGuild = data.serialized_source_guild;
+	    }
+
+	    /**
+	     * Whether this template has unsynced changes
+	     * @type {?boolean}
+	     */
+	    this.unSynced = 'is_dirty' in data ? Boolean(data.is_dirty) : null;
+
+	    return this;
+	  }
+
+	  /**
+	   * Creates a guild based on this template.
+	   * <warn>This is only available to bots in fewer than 10 guilds.</warn>
+	   * @param {string} name The name of the guild
+	   * @param {BufferResolvable|Base64Resolvable} [icon] The icon for the guild
+	   * @returns {Promise<Guild>}
+	   * @deprecated API related to guild ownership may no longer be used.
+	   */
+	  async createGuild(name, icon) {
+	    const { client } = this;
+	    const data = await client.rest.post(Routes.template(this.code), {
+	      body: {
+	        name,
+	        icon: await resolveImage(icon),
+	      },
+	    });
+
+	    if (client.guilds.cache.has(data.id)) return client.guilds.cache.get(data.id);
+
+	    return new Promise(resolve => {
+	      const resolveGuild = guild => {
+	        client.off(Events.GuildCreate, handleGuild);
+	        client.decrementMaxListeners();
+	        resolve(guild);
+	      };
+
+	      const handleGuild = guild => {
+	        if (guild.id === data.id) {
+	          clearTimeout(timeout);
+	          resolveGuild(guild);
+	        }
+	      };
+
+	      client.incrementMaxListeners();
+	      client.on(Events.GuildCreate, handleGuild);
+
+	      const timeout = setTimeout(() => resolveGuild(client.guilds._add(data)), 10_000).unref();
+	    });
+	  }
+
+	  /**
+	   * Options used to edit a guild template.
+	   * @typedef {Object} GuildTemplateEditOptions
+	   * @property {string} [name] The name of this template
+	   * @property {string} [description] The description of this template
+	   */
+
+	  /**
+	   * Updates the metadata of this template.
+	   * @param {GuildTemplateEditOptions} [options] Options for editing the template
+	   * @returns {Promise<GuildTemplate>}
+	   */
+	  async edit({ name, description } = {}) {
+	    const data = await this.client.rest.patch(Routes.guildTemplate(this.guildId, this.code), {
+	      body: { name, description },
+	    });
+	    return this._patch(data);
+	  }
+
+	  /**
+	   * Deletes this template.
+	   * @returns {Promise<GuildTemplate>}
+	   */
+	  async delete() {
+	    await this.client.rest.delete(Routes.guildTemplate(this.guildId, this.code));
+	    return this;
+	  }
+
+	  /**
+	   * Syncs this template to the current state of the guild.
+	   * @returns {Promise<GuildTemplate>}
+	   */
+	  async sync() {
+	    const data = await this.client.rest.put(Routes.guildTemplate(this.guildId, this.code));
+	    return this._patch(data);
+	  }
+
+	  /**
+	   * The time when this template was created at
+	   * @type {Date}
+	   * @readonly
+	   */
+	  get createdAt() {
+	    return new Date(this.createdTimestamp);
+	  }
+
+	  /**
+	   * The time when this template was last synced to the guild
+	   * @type {Date}
+	   * @readonly
+	   */
+	  get updatedAt() {
+	    return new Date(this.updatedTimestamp);
+	  }
+
+	  /**
+	   * The guild that this template belongs to
+	   * @type {?Guild}
+	   * @readonly
+	   */
+	  get guild() {
+	    return this.client.guilds.resolve(this.guildId);
+	  }
+
+	  /**
+	   * The URL of this template
+	   * @type {string}
+	   * @readonly
+	   */
+	  get url() {
+	    return `${RouteBases.template}/${this.code}`;
+	  }
+
+	  /**
+	   * When concatenated with a string, this automatically returns the template's code instead of the template object.
+	   * @returns {string}
+	   * @example
+	   * // Logs: Template: FKvmczH2HyUf
+	   * console.log(`Template: ${guildTemplate}!`);
+	   */
+	  toString() {
+	    return this.code;
+	  }
+	}
+
+	GuildTemplate_1 = GuildTemplate;
+	return GuildTemplate_1;
+}
+
 var GuildScheduledEvent = {};
 
 var hasRequiredGuildScheduledEvent;
@@ -50501,6 +51596,26 @@ function requireInviteFlagsBitField () {
 	return InviteFlagsBitField;
 }
 
+var InviteRole_1;
+var hasRequiredInviteRole;
+
+function requireInviteRole () {
+	if (hasRequiredInviteRole) return InviteRole_1;
+	hasRequiredInviteRole = 1;
+
+	const BaseRole = requireBaseRole();
+
+	/**
+	 * Represents a role received from an invite
+	 *
+	 * @extends {BaseRole}
+	 */
+	class InviteRole extends BaseRole {}
+
+	InviteRole_1 = InviteRole;
+	return InviteRole_1;
+}
+
 var BaseGuild_1;
 var hasRequiredBaseGuild;
 
@@ -50895,13 +52010,20 @@ function requireInvite () {
 	if (hasRequiredInvite) return Invite_1;
 	hasRequiredInvite = 1;
 
+	const { Buffer } = require$$0$1;
+	const { Collection } = requireDist$4();
+	const { lazy } = requireDist$8();
 	const { RouteBases, Routes, PermissionFlagsBits } = requireV10();
 	const Base = requireBase();
 	const { GuildScheduledEvent } = requireGuildScheduledEvent();
 	const IntegrationApplication = requireIntegrationApplication();
 	const InviteStageInstance = requireInviteStageInstance();
 	const { DiscordjsError, ErrorCodes } = requireErrors();
+	const { resolveInviteTargetUsersFile } = requireDataResolver();
 	const { InviteFlagsBitField } = requireInviteFlagsBitField();
+	const { _transformAPIInviteTargetUsersJobStatus } = requireTransformers();
+
+	const getInviteRole = lazy(() => requireInviteRole());
 
 	/**
 	 * Represents an invitation to a guild channel.
@@ -51129,6 +52251,24 @@ function requireInvite () {
 	    } else {
 	      this.flags ??= new InviteFlagsBitField().freeze();
 	    }
+
+	    if ('roles' in data || 'role_ids' in data) {
+	      /**
+	       * The roles assigned to the user upon accepting the invite.
+	       *
+	       * @type {?Collection<Snowflake, Role|InviteRole>}
+	       */
+	      this.roles = new Collection(
+	        data.roles?.map(role => [
+	          role.id,
+	          this.guild?.roles?._add(role, false) ?? new (getInviteRole())(this.client, role),
+	        ]) ??
+	          // `role_ids` is only received from gateway `INVITE_CREATE` event, so `this.guild` should be "Guild" instance
+	          data.role_ids?.map(roleId => [roleId, this.guild.roles.resolve(roleId)]),
+	      );
+	    } else {
+	      this.roles ??= null;
+	    }
 	  }
 
 	  /**
@@ -51205,6 +52345,47 @@ function requireInvite () {
 	  }
 
 	  /**
+	   * Update target users of this invite.
+	   *
+	   * @param {UserResolvable[]|BufferResolvable} targetUsersFile An array of users or a CSV file
+	   * with a single column of user ids for all the users able to accept this invite
+	   * @returns {Promise<void>}
+	   */
+	  async updateTargetUsers(targetUsersFile) {
+	    await this.client.rest.put(Routes.inviteTargetUsers(this.code), {
+	      files: [
+	        {
+	          key: 'target_users_file',
+	          data: await resolveInviteTargetUsersFile(this.client, targetUsersFile),
+	          name: 'users.csv',
+	          contentType: 'text/csv',
+	        },
+	      ],
+	    });
+	  }
+
+	  /**
+	   * Get target users of this invite.
+	   *
+	   * @returns {Promise<Buffer>}
+	   */
+	  async fetchTargetUsers() {
+	    const arrayBuff = await this.client.rest.get(Routes.inviteTargetUsers(this.code));
+
+	    return Buffer.from(arrayBuff);
+	  }
+
+	  /**
+	   * Get status of the job processing target users of this invite.
+	   *
+	   * @returns {Promise<TargetUsersJobStatusForInvite>}
+	   */
+	  async fetchTargetUsersJobStatus() {
+	    const job = await this.client.rest.get(Routes.inviteTargetUsersJobStatus(this.code));
+	    return _transformAPIInviteTargetUsersJobStatus(job);
+	  }
+
+	  /**
 	   * When concatenated with a string, this automatically concatenates the invite's URL instead of the object.
 	   * @returns {string}
 	   * @example
@@ -51237,256 +52418,6 @@ function requireInvite () {
 	return Invite_1;
 }
 
-var GuildTemplate_1;
-var hasRequiredGuildTemplate;
-
-function requireGuildTemplate () {
-	if (hasRequiredGuildTemplate) return GuildTemplate_1;
-	hasRequiredGuildTemplate = 1;
-
-	const { setTimeout, clearTimeout } = require$$1$7;
-	const { RouteBases, Routes } = requireV10();
-	const Base = requireBase();
-	const { resolveImage } = requireDataResolver();
-	const Events = requireEvents();
-
-	/**
-	 * Represents the template for a guild.
-	 * @extends {Base}
-	 */
-	class GuildTemplate extends Base {
-	  /**
-	   * A regular expression that matches guild template links.
-	   * The `code` group property is present on the `exec()` result of this expression.
-	   * @type {RegExp}
-	   * @memberof GuildTemplate
-	   */
-	  static GuildTemplatesPattern = /discord(?:app)?\.(?:com\/template|new)\/(?<code>[\w-]{2,255})/i;
-
-	  constructor(client, data) {
-	    super(client);
-	    this._patch(data);
-	  }
-
-	  _patch(data) {
-	    if ('code' in data) {
-	      /**
-	       * The unique code of this template
-	       * @type {string}
-	       */
-	      this.code = data.code;
-	    }
-
-	    if ('name' in data) {
-	      /**
-	       * The name of this template
-	       * @type {string}
-	       */
-	      this.name = data.name;
-	    }
-
-	    if ('description' in data) {
-	      /**
-	       * The description of this template
-	       * @type {?string}
-	       */
-	      this.description = data.description;
-	    }
-
-	    if ('usage_count' in data) {
-	      /**
-	       * The amount of times this template has been used
-	       * @type {number}
-	       */
-	      this.usageCount = data.usage_count;
-	    }
-
-	    if ('creator_id' in data) {
-	      /**
-	       * The id of the user that created this template
-	       * @type {Snowflake}
-	       */
-	      this.creatorId = data.creator_id;
-	    }
-
-	    if ('creator' in data) {
-	      /**
-	       * The user that created this template
-	       * @type {User}
-	       */
-	      this.creator = this.client.users._add(data.creator);
-	    }
-
-	    if ('created_at' in data) {
-	      /**
-	       * The timestamp of when this template was created at
-	       * @type {number}
-	       */
-	      this.createdTimestamp = Date.parse(data.created_at);
-	    }
-
-	    if ('updated_at' in data) {
-	      /**
-	       * The timestamp of when this template was last synced to the guild
-	       * @type {number}
-	       */
-	      this.updatedTimestamp = Date.parse(data.updated_at);
-	    }
-
-	    if ('source_guild_id' in data) {
-	      /**
-	       * The id of the guild that this template belongs to
-	       * @type {Snowflake}
-	       */
-	      this.guildId = data.source_guild_id;
-	    }
-
-	    if ('serialized_source_guild' in data) {
-	      /**
-	       * The data of the guild that this template would create
-	       * @type {APIGuild}
-	       */
-	      this.serializedGuild = data.serialized_source_guild;
-	    }
-
-	    /**
-	     * Whether this template has unsynced changes
-	     * @type {?boolean}
-	     */
-	    this.unSynced = 'is_dirty' in data ? Boolean(data.is_dirty) : null;
-
-	    return this;
-	  }
-
-	  /**
-	   * Creates a guild based on this template.
-	   * <warn>This is only available to bots in fewer than 10 guilds.</warn>
-	   * @param {string} name The name of the guild
-	   * @param {BufferResolvable|Base64Resolvable} [icon] The icon for the guild
-	   * @returns {Promise<Guild>}
-	   * @deprecated API related to guild ownership may no longer be used.
-	   */
-	  async createGuild(name, icon) {
-	    const { client } = this;
-	    const data = await client.rest.post(Routes.template(this.code), {
-	      body: {
-	        name,
-	        icon: await resolveImage(icon),
-	      },
-	    });
-
-	    if (client.guilds.cache.has(data.id)) return client.guilds.cache.get(data.id);
-
-	    return new Promise(resolve => {
-	      const resolveGuild = guild => {
-	        client.off(Events.GuildCreate, handleGuild);
-	        client.decrementMaxListeners();
-	        resolve(guild);
-	      };
-
-	      const handleGuild = guild => {
-	        if (guild.id === data.id) {
-	          clearTimeout(timeout);
-	          resolveGuild(guild);
-	        }
-	      };
-
-	      client.incrementMaxListeners();
-	      client.on(Events.GuildCreate, handleGuild);
-
-	      const timeout = setTimeout(() => resolveGuild(client.guilds._add(data)), 10_000).unref();
-	    });
-	  }
-
-	  /**
-	   * Options used to edit a guild template.
-	   * @typedef {Object} GuildTemplateEditOptions
-	   * @property {string} [name] The name of this template
-	   * @property {string} [description] The description of this template
-	   */
-
-	  /**
-	   * Updates the metadata of this template.
-	   * @param {GuildTemplateEditOptions} [options] Options for editing the template
-	   * @returns {Promise<GuildTemplate>}
-	   */
-	  async edit({ name, description } = {}) {
-	    const data = await this.client.rest.patch(Routes.guildTemplate(this.guildId, this.code), {
-	      body: { name, description },
-	    });
-	    return this._patch(data);
-	  }
-
-	  /**
-	   * Deletes this template.
-	   * @returns {Promise<GuildTemplate>}
-	   */
-	  async delete() {
-	    await this.client.rest.delete(Routes.guildTemplate(this.guildId, this.code));
-	    return this;
-	  }
-
-	  /**
-	   * Syncs this template to the current state of the guild.
-	   * @returns {Promise<GuildTemplate>}
-	   */
-	  async sync() {
-	    const data = await this.client.rest.put(Routes.guildTemplate(this.guildId, this.code));
-	    return this._patch(data);
-	  }
-
-	  /**
-	   * The time when this template was created at
-	   * @type {Date}
-	   * @readonly
-	   */
-	  get createdAt() {
-	    return new Date(this.createdTimestamp);
-	  }
-
-	  /**
-	   * The time when this template was last synced to the guild
-	   * @type {Date}
-	   * @readonly
-	   */
-	  get updatedAt() {
-	    return new Date(this.updatedTimestamp);
-	  }
-
-	  /**
-	   * The guild that this template belongs to
-	   * @type {?Guild}
-	   * @readonly
-	   */
-	  get guild() {
-	    return this.client.guilds.resolve(this.guildId);
-	  }
-
-	  /**
-	   * The URL of this template
-	   * @type {string}
-	   * @readonly
-	   */
-	  get url() {
-	    return `${RouteBases.template}/${this.code}`;
-	  }
-
-	  /**
-	   * When concatenated with a string, this automatically returns the template's code instead of the template object.
-	   * @returns {string}
-	   * @example
-	   * // Logs: Template: FKvmczH2HyUf
-	   * console.log(`Template: ${guildTemplate}!`);
-	   */
-	  toString() {
-	    return this.code;
-	  }
-	}
-
-	GuildTemplate_1 = GuildTemplate;
-	return GuildTemplate_1;
-}
-
 var DataResolver;
 var hasRequiredDataResolver;
 
@@ -51499,7 +52430,26 @@ function requireDataResolver () {
 	const path$1 = path;
 	const { fetch } = requireUndici();
 	const { DiscordjsError, DiscordjsTypeError, ErrorCodes } = requireErrors();
-	const Invite = requireInvite();
+
+	/**
+	 * Resolves target users file to CSV.
+	 *
+	 * @param {Client} client The client
+	 * @param {UserResolvable[]|BufferResolvable} targetUsersFile The target users file for invite
+	 * @returns {Promise<string>}
+	 * @ignore
+	 */
+	async function resolveInviteTargetUsersFile(client, targetUsersFile) {
+	  let usersCsv;
+	  if (Array.isArray(targetUsersFile)) {
+	    usersCsv = targetUsersFile.map(user => client.users.resolveId(user)).join('\n');
+	  } else {
+	    const resolved = await resolveFile(targetUsersFile);
+	    usersCsv = resolved.data.toString('utf8');
+	  }
+
+	  return usersCsv;
+	}
 
 	/**
 	 * Data that can be resolved to give an invite code. This can be:
@@ -51633,7 +52583,18 @@ function requireDataResolver () {
 	  return resolveBase64(file.data);
 	}
 
-	DataResolver = { resolveCode, resolveInviteCode, resolveGuildTemplateCode, resolveImage, resolveBase64, resolveFile };
+	DataResolver = {
+	  resolveCode,
+	  resolveInviteCode,
+	  resolveGuildTemplateCode,
+	  resolveImage,
+	  resolveBase64,
+	  resolveFile,
+	  resolveInviteTargetUsersFile,
+	};
+
+	// Fixes circular
+	const Invite = requireInvite();
 	return DataResolver;
 }
 
@@ -53217,6 +54178,9 @@ function requireApplicationCommand () {
 	   * @property {ApplicationCommandOptionData[]} [options] Additional options if this option is a subcommand (group)
 	   * @property {ChannelType[]} [channelTypes] When the option type is channel,
 	   * the allowed types of channels that can be selected
+	   * @property {FileUploadType[]} [fileTypes] When the option type is attachment,
+	   * the allowed types of files that can be uploaded. When only using extensions, include `.jpg`
+	   * for images and both `.mp4` and `.mov` for videos for mobile compatibility
 	   * @property {number} [minValue] The minimum value for an {@link ApplicationCommandOptionType.Integer} or
 	   * {@link ApplicationCommandOptionType.Number} option
 	   * @property {number} [maxValue] The maximum value for an {@link ApplicationCommandOptionType.Integer} or
@@ -53448,6 +54412,7 @@ function requireApplicationCommand () {
 	      option.choices?.length !== existing.choices?.length ||
 	      option.options?.length !== existing.options?.length ||
 	      (option.channelTypes ?? option.channel_types)?.length !== existing.channelTypes?.length ||
+	      (option.fileTypes ?? option.file_types)?.length !== existing.fileTypes?.length ||
 	      (option.minValue ?? option.min_value) !== existing.minValue ||
 	      (option.maxValue ?? option.max_value) !== existing.maxValue ||
 	      (option.minLength ?? option.min_length) !== existing.minLength ||
@@ -53492,6 +54457,13 @@ function requireApplicationCommand () {
 	      }
 	    }
 
+	    if (existing.fileTypes) {
+	      const newTypes = option.fileTypes ?? option.file_types;
+	      for (const type of existing.fileTypes) {
+	        if (!newTypes.includes(type)) return false;
+	      }
+	    }
+
 	    if (existing.options) {
 	      return this.optionsEqual(existing.options, option.options, enforceOptionOrder);
 	    }
@@ -53516,6 +54488,9 @@ function requireApplicationCommand () {
 	   * @property {ApplicationCommandOption[]} [options] Additional options if this option is a subcommand (group)
 	   * @property {ApplicationCommandOptionAllowedChannelTypes[]} [channelTypes] When the option type is channel,
 	   * the allowed types of channels that can be selected
+	   * @property {FileUploadType[]} [fileTypes] When the option type is attachment,
+	   * the allowed types of files that can be uploaded. When only using extensions, include `.jpg`
+	   * for images and both `.mp4` and `.mov` for videos for mobile compatibility
 	   * @property {number} [minValue] The minimum value for an {@link ApplicationCommandOptionType.Integer} or
 	   * {@link ApplicationCommandOptionType.Number} option
 	   * @property {number} [maxValue] The maximum value for an {@link ApplicationCommandOptionType.Integer} or
@@ -53544,6 +54519,7 @@ function requireApplicationCommand () {
 	   */
 	  static transformOption(option, received) {
 	    const channelTypesKey = received ? 'channelTypes' : 'channel_types';
+	    const fileTypesKey = received ? 'fileTypes' : 'file_types';
 	    const minValueKey = received ? 'minValue' : 'min_value';
 	    const maxValueKey = received ? 'maxValue' : 'max_value';
 	    const minLengthKey = received ? 'minLength' : 'min_length';
@@ -53575,6 +54551,7 @@ function requireApplicationCommand () {
 	      })),
 	      options: option.options?.map(opt => this.transformOption(opt, received)),
 	      [channelTypesKey]: option.channelTypes ?? option.channel_types,
+	      [fileTypesKey]: option.fileTypes ?? option.file_types,
 	      [minValueKey]: option.minValue ?? option.min_value,
 	      [maxValueKey]: option.maxValue ?? option.max_value,
 	      [minLengthKey]: option.minLength ?? option.min_length,
@@ -61640,6 +62617,7 @@ function requireDist$2 () {
 		  constructor(data = {}) {
 		    this.data = data;
 		  }
+		  data;
 		  static {
 		    __name(this, "StringSelectMenuOptionBuilder");
 		  }
@@ -62095,6 +63073,7 @@ function requireDist$2 () {
 		  constructor(data = {}) {
 		    this.data = data;
 		  }
+		  data;
 		  static {
 		    __name(this, "CheckboxGroupOptionBuilder");
 		  }
@@ -62316,6 +63295,7 @@ function requireDist$2 () {
 		  constructor(data = {}) {
 		    this.data = data;
 		  }
+		  data;
 		  static {
 		    __name(this, "RadioGroupOptionBuilder");
 		  }
@@ -62497,15 +63477,29 @@ function requireDist$2 () {
 		__export(Assertions_exports4, {
 		  fileUploadPredicate: () => fileUploadPredicate
 		});
-		var import_shapeshift4 = /*@__PURE__*/ requireCjs();
+		var import_shapeshift5 = /*@__PURE__*/ requireCjs();
 		var import_v107 = requireV10();
-		var fileUploadPredicate = import_shapeshift4.s.object({
-		  type: import_shapeshift4.s.literal(import_v107.ComponentType.FileUpload),
+
+		// src/util/fileUpload.ts
+		var import_shapeshift4 = /*@__PURE__*/ requireCjs();
+		var fileUploadTypesValidator = import_shapeshift4.s.array(
+		  import_shapeshift4.s.union([
+		    import_shapeshift4.s.literal("audio"),
+		    import_shapeshift4.s.literal("image"),
+		    import_shapeshift4.s.literal("video"),
+		    import_shapeshift4.s.string().lengthGreaterThanOrEqual(2).regex(/^\./)
+		  ])
+		).lengthLessThanOrEqual(10).setValidationEnabled(isValidationEnabled);
+
+		// src/components/fileUpload/Assertions.ts
+		var fileUploadPredicate = import_shapeshift5.s.object({
+		  type: import_shapeshift5.s.literal(import_v107.ComponentType.FileUpload),
 		  id: idValidator.optional(),
 		  custom_id: customIdValidator,
-		  min_values: import_shapeshift4.s.number().greaterThanOrEqual(0).lessThanOrEqual(10).optional(),
-		  max_values: import_shapeshift4.s.number().greaterThanOrEqual(1).lessThanOrEqual(10).optional(),
-		  required: import_shapeshift4.s.boolean().optional()
+		  min_values: import_shapeshift5.s.number().greaterThanOrEqual(0).lessThanOrEqual(10).optional(),
+		  max_values: import_shapeshift5.s.number().greaterThanOrEqual(1).lessThanOrEqual(10).optional(),
+		  file_types: fileUploadTypesValidator.optional(),
+		  required: import_shapeshift5.s.boolean().optional()
 		});
 
 		// src/components/fileUpload/FileUpload.ts
@@ -62524,6 +63518,7 @@ function requireDist$2 () {
 		   * 	custom_id: "file_upload",
 		   *  min_values: 2,
 		   *  max_values: 5,
+		   *  file_types: ["image", ".pdf"],
 		   * });
 		   * ```
 		   * @example
@@ -62533,7 +63528,9 @@ function requireDist$2 () {
 		   * 	custom_id: "file_upload",
 		   *  min_values: 2,
 		   *  max_values: 5,
-		   * }).setRequired();
+		   * })
+		   * 	.setFileTypes("image", ".pdf")
+		   * 	.setRequired();
 		   * ```
 		   */
 		  constructor(data = {}) {
@@ -62581,6 +63578,38 @@ function requireDist$2 () {
 		    return this;
 		  }
 		  /**
+		   * Adds file types allowed in this file upload.
+		   *
+		   * @remarks
+		   * When specifying only extensions, include `.jpg` for image uploads and both `.mp4` and `.mov`
+		   * for video uploads due to mobile platform limitations.
+		   * @param fileTypes - The file groups or dot-prefixed extensions to allow
+		   */
+		  addFileTypes(...fileTypes) {
+		    this.data.file_types ??= [];
+		    this.data.file_types.push(...normalizeArray(fileTypes));
+		    return this;
+		  }
+		  /**
+		   * Sets the file types allowed in this file upload.
+		   *
+		   * @remarks
+		   * When specifying only extensions, include `.jpg` for image uploads and both `.mp4` and `.mov`
+		   * for video uploads due to mobile platform limitations.
+		   * @param fileTypes - The file groups or dot-prefixed extensions to allow
+		   */
+		  setFileTypes(...fileTypes) {
+		    this.data.file_types = normalizeArray(fileTypes);
+		    return this;
+		  }
+		  /**
+		   * Clears the file types allowed in this file upload.
+		   */
+		  clearFileTypes() {
+		    this.data.file_types = void 0;
+		    return this;
+		  }
+		  /**
 		   * Sets whether this file upload is required.
 		   *
 		   * @param required - Whether this file upload is required
@@ -62617,17 +63646,17 @@ function requireDist$2 () {
 		  validateRequiredParameters: () => validateRequiredParameters,
 		  valueValidator: () => valueValidator
 		});
-		var import_shapeshift5 = /*@__PURE__*/ requireCjs();
+		var import_shapeshift6 = /*@__PURE__*/ requireCjs();
 		var import_v109 = requireV10();
-		var textInputStyleValidator = import_shapeshift5.s.nativeEnum(import_v109.TextInputStyle).setValidationEnabled(isValidationEnabled);
-		var minLengthValidator = import_shapeshift5.s.number().int().greaterThanOrEqual(0).lessThanOrEqual(4e3).setValidationEnabled(isValidationEnabled);
-		var maxLengthValidator = import_shapeshift5.s.number().int().greaterThanOrEqual(1).lessThanOrEqual(4e3).setValidationEnabled(isValidationEnabled);
-		var requiredValidator = import_shapeshift5.s.boolean().setValidationEnabled(isValidationEnabled);
-		var valueValidator = import_shapeshift5.s.string().lengthLessThanOrEqual(4e3).setValidationEnabled(isValidationEnabled);
-		var placeholderValidator2 = import_shapeshift5.s.string().lengthLessThanOrEqual(100).setValidationEnabled(isValidationEnabled);
-		var labelValidator = import_shapeshift5.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(45).setValidationEnabled(isValidationEnabled);
-		var textInputPredicate = import_shapeshift5.s.object({
-		  type: import_shapeshift5.s.literal(import_v109.ComponentType.TextInput),
+		var textInputStyleValidator = import_shapeshift6.s.nativeEnum(import_v109.TextInputStyle).setValidationEnabled(isValidationEnabled);
+		var minLengthValidator = import_shapeshift6.s.number().int().greaterThanOrEqual(0).lessThanOrEqual(4e3).setValidationEnabled(isValidationEnabled);
+		var maxLengthValidator = import_shapeshift6.s.number().int().greaterThanOrEqual(1).lessThanOrEqual(4e3).setValidationEnabled(isValidationEnabled);
+		var requiredValidator = import_shapeshift6.s.boolean().setValidationEnabled(isValidationEnabled);
+		var valueValidator = import_shapeshift6.s.string().lengthLessThanOrEqual(4e3).setValidationEnabled(isValidationEnabled);
+		var placeholderValidator2 = import_shapeshift6.s.string().lengthLessThanOrEqual(100).setValidationEnabled(isValidationEnabled);
+		var labelValidator = import_shapeshift6.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(45).setValidationEnabled(isValidationEnabled);
+		var textInputPredicate = import_shapeshift6.s.object({
+		  type: import_shapeshift6.s.literal(import_v109.ComponentType.TextInput),
 		  custom_id: customIdValidator,
 		  style: textInputStyleValidator,
 		  id: idValidator.optional(),
@@ -62976,56 +64005,56 @@ function requireDist$2 () {
 		  selectMenuStringPredicate: () => selectMenuStringPredicate,
 		  selectMenuUserPredicate: () => selectMenuUserPredicate
 		});
-		var import_shapeshift6 = /*@__PURE__*/ requireCjs();
+		var import_shapeshift7 = /*@__PURE__*/ requireCjs();
 		var import_v1013 = requireV10();
-		var selectMenuBasePredicate = import_shapeshift6.s.object({
+		var selectMenuBasePredicate = import_shapeshift7.s.object({
 		  id: idValidator.optional(),
-		  placeholder: import_shapeshift6.s.string().lengthLessThanOrEqual(150).optional(),
-		  min_values: import_shapeshift6.s.number().greaterThanOrEqual(0).lessThanOrEqual(25).optional(),
-		  max_values: import_shapeshift6.s.number().greaterThanOrEqual(0).lessThanOrEqual(25).optional(),
+		  placeholder: import_shapeshift7.s.string().lengthLessThanOrEqual(150).optional(),
+		  min_values: import_shapeshift7.s.number().greaterThanOrEqual(0).lessThanOrEqual(25).optional(),
+		  max_values: import_shapeshift7.s.number().greaterThanOrEqual(0).lessThanOrEqual(25).optional(),
 		  custom_id: customIdValidator,
-		  disabled: import_shapeshift6.s.boolean().optional()
+		  disabled: import_shapeshift7.s.boolean().optional()
 		});
 		var selectMenuChannelPredicate = selectMenuBasePredicate.extend({
-		  type: import_shapeshift6.s.literal(import_v1013.ComponentType.ChannelSelect),
-		  channel_types: import_shapeshift6.s.nativeEnum(import_v1013.ChannelType).array().optional(),
-		  default_values: import_shapeshift6.s.object({ id: import_shapeshift6.s.string(), type: import_shapeshift6.s.literal(import_v1013.SelectMenuDefaultValueType.Channel) }).array().lengthLessThanOrEqual(25).optional()
+		  type: import_shapeshift7.s.literal(import_v1013.ComponentType.ChannelSelect),
+		  channel_types: import_shapeshift7.s.nativeEnum(import_v1013.ChannelType).array().optional(),
+		  default_values: import_shapeshift7.s.object({ id: import_shapeshift7.s.string(), type: import_shapeshift7.s.literal(import_v1013.SelectMenuDefaultValueType.Channel) }).array().lengthLessThanOrEqual(25).optional()
 		}).setValidationEnabled(isValidationEnabled);
 		var selectMenuMentionablePredicate = selectMenuBasePredicate.extend({
-		  type: import_shapeshift6.s.literal(import_v1013.ComponentType.MentionableSelect),
-		  default_values: import_shapeshift6.s.object({
-		    id: import_shapeshift6.s.string(),
-		    type: import_shapeshift6.s.union([import_shapeshift6.s.literal(import_v1013.SelectMenuDefaultValueType.Role), import_shapeshift6.s.literal(import_v1013.SelectMenuDefaultValueType.User)])
+		  type: import_shapeshift7.s.literal(import_v1013.ComponentType.MentionableSelect),
+		  default_values: import_shapeshift7.s.object({
+		    id: import_shapeshift7.s.string(),
+		    type: import_shapeshift7.s.union([import_shapeshift7.s.literal(import_v1013.SelectMenuDefaultValueType.Role), import_shapeshift7.s.literal(import_v1013.SelectMenuDefaultValueType.User)])
 		  }).array().lengthLessThanOrEqual(25).optional()
 		}).setValidationEnabled(isValidationEnabled);
 		var selectMenuRolePredicate = selectMenuBasePredicate.extend({
-		  type: import_shapeshift6.s.literal(import_v1013.ComponentType.RoleSelect),
-		  default_values: import_shapeshift6.s.object({ id: import_shapeshift6.s.string(), type: import_shapeshift6.s.literal(import_v1013.SelectMenuDefaultValueType.Role) }).array().lengthLessThanOrEqual(25).optional()
+		  type: import_shapeshift7.s.literal(import_v1013.ComponentType.RoleSelect),
+		  default_values: import_shapeshift7.s.object({ id: import_shapeshift7.s.string(), type: import_shapeshift7.s.literal(import_v1013.SelectMenuDefaultValueType.Role) }).array().lengthLessThanOrEqual(25).optional()
 		}).setValidationEnabled(isValidationEnabled);
 		var selectMenuUserPredicate = selectMenuBasePredicate.extend({
-		  type: import_shapeshift6.s.literal(import_v1013.ComponentType.UserSelect),
-		  default_values: import_shapeshift6.s.object({ id: import_shapeshift6.s.string(), type: import_shapeshift6.s.literal(import_v1013.SelectMenuDefaultValueType.User) }).array().lengthLessThanOrEqual(25).optional()
+		  type: import_shapeshift7.s.literal(import_v1013.ComponentType.UserSelect),
+		  default_values: import_shapeshift7.s.object({ id: import_shapeshift7.s.string(), type: import_shapeshift7.s.literal(import_v1013.SelectMenuDefaultValueType.User) }).array().lengthLessThanOrEqual(25).optional()
 		}).setValidationEnabled(isValidationEnabled);
-		var selectMenuStringOptionPredicate = import_shapeshift6.s.object({
-		  label: import_shapeshift6.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(100),
-		  value: import_shapeshift6.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(100),
-		  description: import_shapeshift6.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(100).optional(),
+		var selectMenuStringOptionPredicate = import_shapeshift7.s.object({
+		  label: import_shapeshift7.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(100),
+		  value: import_shapeshift7.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(100),
+		  description: import_shapeshift7.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(100).optional(),
 		  emoji: emojiValidator.optional(),
-		  default: import_shapeshift6.s.boolean().optional()
+		  default: import_shapeshift7.s.boolean().optional()
 		}).setValidationEnabled(isValidationEnabled);
 		var selectMenuStringPredicate = selectMenuBasePredicate.extend({
-		  type: import_shapeshift6.s.literal(import_v1013.ComponentType.StringSelect),
+		  type: import_shapeshift7.s.literal(import_v1013.ComponentType.StringSelect),
 		  options: selectMenuStringOptionPredicate.array().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(25)
 		}).reshape((value) => {
 		  if (value.min_values !== void 0 && value.options.length < value.min_values) {
-		    return import_shapeshift6.Result.err(new RangeError(`The number of options must be greater than or equal to min_values`));
+		    return import_shapeshift7.Result.err(new RangeError(`The number of options must be greater than or equal to min_values`));
 		  }
 		  if (value.min_values !== void 0 && value.max_values !== void 0 && value.min_values > value.max_values) {
-		    return import_shapeshift6.Result.err(
+		    return import_shapeshift7.Result.err(
 		      new RangeError(`The maximum amount of options must be greater than or equal to the minimum amount of options`)
 		    );
 		  }
-		  return import_shapeshift6.Result.ok(value);
+		  return import_shapeshift7.Result.ok(value);
 		}).setValidationEnabled(isValidationEnabled);
 
 		// src/components/selectMenu/StringSelectMenu.ts
@@ -63345,14 +64374,14 @@ function requireDist$2 () {
 		__export(Assertions_exports7, {
 		  labelPredicate: () => labelPredicate
 		});
-		var import_shapeshift7 = /*@__PURE__*/ requireCjs();
+		var import_shapeshift8 = /*@__PURE__*/ requireCjs();
 		var import_v1017 = requireV10();
-		var labelPredicate = import_shapeshift7.s.object({
+		var labelPredicate = import_shapeshift8.s.object({
 		  id: idValidator.optional(),
-		  type: import_shapeshift7.s.literal(import_v1017.ComponentType.Label),
-		  label: import_shapeshift7.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(45),
-		  description: import_shapeshift7.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(100).optional(),
-		  component: import_shapeshift7.s.union([
+		  type: import_shapeshift8.s.literal(import_v1017.ComponentType.Label),
+		  label: import_shapeshift8.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(45),
+		  description: import_shapeshift8.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(100).optional(),
+		  component: import_shapeshift8.s.union([
 		    textInputPredicate,
 		    selectMenuUserPredicate,
 		    selectMenuRolePredicate,
@@ -63553,7 +64582,7 @@ function requireDist$2 () {
 		  unfurledMediaItemPredicate: () => unfurledMediaItemPredicate,
 		  validateComponentArray: () => validateComponentArray
 		});
-		var import_shapeshift8 = /*@__PURE__*/ requireCjs();
+		var import_shapeshift9 = /*@__PURE__*/ requireCjs();
 		var import_v1020 = requireV10();
 
 		// src/components/v2/Thumbnail.ts
@@ -63638,28 +64667,28 @@ function requireDist$2 () {
 		};
 
 		// src/components/v2/Assertions.ts
-		var unfurledMediaItemPredicate = import_shapeshift8.s.object({
-		  url: import_shapeshift8.s.string().url(
+		var unfurledMediaItemPredicate = import_shapeshift9.s.object({
+		  url: import_shapeshift9.s.string().url(
 		    { allowedProtocols: ["http:", "https:", "attachment:"] },
 		    { message: "Invalid protocol for media URL. Must be http:, https:, or attachment:" }
 		  )
 		}).setValidationEnabled(isValidationEnabled);
-		var descriptionPredicate2 = import_shapeshift8.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(1024).setValidationEnabled(isValidationEnabled);
-		var filePredicate = import_shapeshift8.s.object({
-		  url: import_shapeshift8.s.string().url({ allowedProtocols: ["attachment:"] }, { message: "Invalid protocol for file URL. Must be attachment:" })
+		var descriptionPredicate2 = import_shapeshift9.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(1024).setValidationEnabled(isValidationEnabled);
+		var filePredicate = import_shapeshift9.s.object({
+		  url: import_shapeshift9.s.string().url({ allowedProtocols: ["attachment:"] }, { message: "Invalid protocol for file URL. Must be attachment:" })
 		}).setValidationEnabled(isValidationEnabled);
-		var spoilerPredicate = import_shapeshift8.s.boolean();
-		var dividerPredicate = import_shapeshift8.s.boolean();
-		var spacingPredicate = import_shapeshift8.s.nativeEnum(import_v1020.SeparatorSpacingSize);
-		var textDisplayContentPredicate = import_shapeshift8.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(4e3).setValidationEnabled(isValidationEnabled);
-		var accessoryPredicate = import_shapeshift8.s.instance(ButtonBuilder).or(import_shapeshift8.s.instance(ThumbnailBuilder)).setValidationEnabled(isValidationEnabled);
+		var spoilerPredicate = import_shapeshift9.s.boolean();
+		var dividerPredicate = import_shapeshift9.s.boolean();
+		var spacingPredicate = import_shapeshift9.s.nativeEnum(import_v1020.SeparatorSpacingSize);
+		var textDisplayContentPredicate = import_shapeshift9.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(4e3).setValidationEnabled(isValidationEnabled);
+		var accessoryPredicate = import_shapeshift9.s.instance(ButtonBuilder).or(import_shapeshift9.s.instance(ThumbnailBuilder)).setValidationEnabled(isValidationEnabled);
 		var containerColorPredicate = colorPredicate.nullish();
 		function assertReturnOfBuilder(input, ExpectedInstanceOf) {
-		  import_shapeshift8.s.instance(ExpectedInstanceOf).setValidationEnabled(isValidationEnabled).parse(input);
+		  import_shapeshift9.s.instance(ExpectedInstanceOf).setValidationEnabled(isValidationEnabled).parse(input);
 		}
 		__name(assertReturnOfBuilder, "assertReturnOfBuilder");
 		function validateComponentArray(input, min, max, ExpectedInstanceOf) {
-		  (ExpectedInstanceOf ? import_shapeshift8.s.instance(ExpectedInstanceOf) : import_shapeshift8.s.instance(ComponentBuilder)).array().lengthGreaterThanOrEqual(min).lengthLessThanOrEqual(max).setValidationEnabled(isValidationEnabled).parse(input);
+		  (ExpectedInstanceOf ? import_shapeshift9.s.instance(ExpectedInstanceOf) : import_shapeshift9.s.instance(ComponentBuilder)).array().lengthGreaterThanOrEqual(min).lengthLessThanOrEqual(max).setValidationEnabled(isValidationEnabled).parse(input);
 		}
 		__name(validateComponentArray, "validateComponentArray");
 
@@ -64454,9 +65483,9 @@ function requireDist$2 () {
 		  titleValidator: () => titleValidator,
 		  validateRequiredParameters: () => validateRequiredParameters2
 		});
-		var import_shapeshift9 = /*@__PURE__*/ requireCjs();
-		var titleValidator = import_shapeshift9.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(45).setValidationEnabled(isValidationEnabled);
-		var componentsValidator = import_shapeshift9.s.union([import_shapeshift9.s.instance(ActionRowBuilder), import_shapeshift9.s.instance(LabelBuilder), import_shapeshift9.s.instance(TextDisplayBuilder)]).array().lengthGreaterThanOrEqual(1).setValidationEnabled(isValidationEnabled);
+		var import_shapeshift10 = /*@__PURE__*/ requireCjs();
+		var titleValidator = import_shapeshift10.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(45).setValidationEnabled(isValidationEnabled);
+		var componentsValidator = import_shapeshift10.s.union([import_shapeshift10.s.instance(ActionRowBuilder), import_shapeshift10.s.instance(LabelBuilder), import_shapeshift10.s.instance(TextDisplayBuilder)]).array().lengthGreaterThanOrEqual(1).setValidationEnabled(isValidationEnabled);
 		function validateRequiredParameters2(customId, title, components) {
 		  customIdValidator.parse(customId);
 		  titleValidator.parse(title);
@@ -64660,20 +65689,20 @@ function requireDist$2 () {
 		  validateRequired: () => validateRequired,
 		  validateRequiredParameters: () => validateRequiredParameters3
 		});
-		var import_shapeshift10 = /*@__PURE__*/ requireCjs();
+		var import_shapeshift11 = /*@__PURE__*/ requireCjs();
 		var import_v1030 = requireV10();
-		var namePredicate = import_shapeshift10.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(32).regex(/^[\p{Ll}\p{Lm}\p{Lo}\p{N}\p{sc=Devanagari}\p{sc=Thai}_-]+$/u).setValidationEnabled(isValidationEnabled);
+		var namePredicate = import_shapeshift11.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(32).regex(/^[\p{Ll}\p{Lm}\p{Lo}\p{N}\p{sc=Devanagari}\p{sc=Thai}_-]+$/u).setValidationEnabled(isValidationEnabled);
 		function validateName(name) {
 		  namePredicate.parse(name);
 		}
 		__name(validateName, "validateName");
-		var descriptionPredicate3 = import_shapeshift10.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(100).setValidationEnabled(isValidationEnabled);
-		var localePredicate = import_shapeshift10.s.nativeEnum(import_v1030.Locale);
+		var descriptionPredicate3 = import_shapeshift11.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(100).setValidationEnabled(isValidationEnabled);
+		var localePredicate = import_shapeshift11.s.nativeEnum(import_v1030.Locale);
 		function validateDescription(description) {
 		  descriptionPredicate3.parse(description);
 		}
 		__name(validateDescription, "validateDescription");
-		var maxArrayLengthPredicate = import_shapeshift10.s.unknown().array().lengthLessThanOrEqual(25).setValidationEnabled(isValidationEnabled);
+		var maxArrayLengthPredicate = import_shapeshift11.s.unknown().array().lengthLessThanOrEqual(25).setValidationEnabled(isValidationEnabled);
 		function validateLocale(locale) {
 		  return localePredicate.parse(locale);
 		}
@@ -64688,7 +65717,7 @@ function requireDist$2 () {
 		  validateMaxOptionsLength(options);
 		}
 		__name(validateRequiredParameters3, "validateRequiredParameters");
-		var booleanPredicate = import_shapeshift10.s.boolean();
+		var booleanPredicate = import_shapeshift11.s.boolean();
 		function validateDefaultPermission(value) {
 		  booleanPredicate.parse(value);
 		}
@@ -64697,29 +65726,29 @@ function requireDist$2 () {
 		  booleanPredicate.parse(required);
 		}
 		__name(validateRequired, "validateRequired");
-		var choicesLengthPredicate = import_shapeshift10.s.number().lessThanOrEqual(25).setValidationEnabled(isValidationEnabled);
+		var choicesLengthPredicate = import_shapeshift11.s.number().lessThanOrEqual(25).setValidationEnabled(isValidationEnabled);
 		function validateChoicesLength(amountAdding, choices) {
 		  choicesLengthPredicate.parse((choices?.length ?? 0) + amountAdding);
 		}
 		__name(validateChoicesLength, "validateChoicesLength");
 		function assertReturnOfBuilder2(input, ExpectedInstanceOf) {
-		  import_shapeshift10.s.instance(ExpectedInstanceOf).parse(input);
+		  import_shapeshift11.s.instance(ExpectedInstanceOf).parse(input);
 		}
 		__name(assertReturnOfBuilder2, "assertReturnOfBuilder");
-		var localizationMapPredicate = import_shapeshift10.s.object(Object.fromEntries(Object.values(import_v1030.Locale).map((locale) => [locale, import_shapeshift10.s.string().nullish()]))).strict().nullish().setValidationEnabled(isValidationEnabled);
+		var localizationMapPredicate = import_shapeshift11.s.object(Object.fromEntries(Object.values(import_v1030.Locale).map((locale) => [locale, import_shapeshift11.s.string().nullish()]))).strict().nullish().setValidationEnabled(isValidationEnabled);
 		function validateLocalizationMap(value) {
 		  localizationMapPredicate.parse(value);
 		}
 		__name(validateLocalizationMap, "validateLocalizationMap");
-		var dmPermissionPredicate = import_shapeshift10.s.boolean().nullish();
+		var dmPermissionPredicate = import_shapeshift11.s.boolean().nullish();
 		function validateDMPermission(value) {
 		  dmPermissionPredicate.parse(value);
 		}
 		__name(validateDMPermission, "validateDMPermission");
-		var memberPermissionPredicate = import_shapeshift10.s.union([
-		  import_shapeshift10.s.bigint().transform((value) => value.toString()),
-		  import_shapeshift10.s.number().safeInt().transform((value) => value.toString()),
-		  import_shapeshift10.s.string().regex(/^\d+$/)
+		var memberPermissionPredicate = import_shapeshift11.s.union([
+		  import_shapeshift11.s.bigint().transform((value) => value.toString()),
+		  import_shapeshift11.s.number().safeInt().transform((value) => value.toString()),
+		  import_shapeshift11.s.string().regex(/^\d+$/)
 		]).nullish();
 		function validateDefaultMemberPermissions(permissions) {
 		  return memberPermissionPredicate.parse(permissions);
@@ -64729,11 +65758,11 @@ function requireDist$2 () {
 		  booleanPredicate.parse(value);
 		}
 		__name(validateNSFW, "validateNSFW");
-		var contextsPredicate = import_shapeshift10.s.array(
-		  import_shapeshift10.s.nativeEnum(import_v1030.InteractionContextType).setValidationEnabled(isValidationEnabled)
+		var contextsPredicate = import_shapeshift11.s.array(
+		  import_shapeshift11.s.nativeEnum(import_v1030.InteractionContextType).setValidationEnabled(isValidationEnabled)
 		);
-		var integrationTypesPredicate = import_shapeshift10.s.array(
-		  import_shapeshift10.s.nativeEnum(import_v1030.ApplicationIntegrationType).setValidationEnabled(isValidationEnabled)
+		var integrationTypesPredicate = import_shapeshift11.s.array(
+		  import_shapeshift11.s.nativeEnum(import_v1030.ApplicationIntegrationType).setValidationEnabled(isValidationEnabled)
 		);
 
 		// src/interactions/slashCommands/SlashCommandBuilder.ts
@@ -65009,6 +66038,48 @@ function requireDist$2 () {
 		   */
 		  type = import_v1032.ApplicationCommandOptionType.Attachment;
 		  /**
+		   * The file types allowed for this attachment option.
+		   */
+		  file_types;
+		  /**
+		   * Adds file types allowed for this attachment option.
+		   *
+		   * @remarks
+		   * When specifying only extensions, include `.jpg` for image uploads and both `.mp4` and `.mov`
+		   * for video uploads due to mobile platform limitations.
+		   * @param fileTypes - The file groups or dot-prefixed extensions to allow
+		   */
+		  addFileTypes(...fileTypes) {
+		    const normalizedFileTypes = normalizeArray(fileTypes);
+		    fileUploadTypesValidator.parse([...this.file_types ?? [], ...normalizedFileTypes]);
+		    if (this.file_types === void 0) {
+		      Reflect.set(this, "file_types", []);
+		    }
+		    this.file_types.push(...normalizedFileTypes);
+		    return this;
+		  }
+		  /**
+		   * Sets the file types allowed for this attachment option.
+		   *
+		   * @remarks
+		   * When specifying only extensions, include `.jpg` for image uploads and both `.mp4` and `.mov`
+		   * for video uploads due to mobile platform limitations.
+		   * @param fileTypes - The file groups or dot-prefixed extensions to allow
+		   */
+		  setFileTypes(...fileTypes) {
+		    const normalizedFileTypes = normalizeArray(fileTypes);
+		    fileUploadTypesValidator.parse(normalizedFileTypes);
+		    Reflect.set(this, "file_types", normalizedFileTypes);
+		    return this;
+		  }
+		  /**
+		   * Clears the file types allowed for this attachment option.
+		   */
+		  clearFileTypes() {
+		    Reflect.set(this, "file_types", void 0);
+		    return this;
+		  }
+		  /**
 		   * {@inheritDoc ApplicationCommandOptionBase.toJSON}
 		   */
 		  toJSON() {
@@ -65041,7 +66112,7 @@ function requireDist$2 () {
 		var import_ts_mixer = require$$5;
 
 		// src/interactions/slashCommands/mixins/ApplicationCommandOptionChannelTypesMixin.ts
-		var import_shapeshift11 = /*@__PURE__*/ requireCjs();
+		var import_shapeshift12 = /*@__PURE__*/ requireCjs();
 		var import_v1034 = requireV10();
 		var allowedChannelTypes = [
 		  import_v1034.ChannelType.GuildText,
@@ -65055,7 +66126,7 @@ function requireDist$2 () {
 		  import_v1034.ChannelType.GuildForum,
 		  import_v1034.ChannelType.GuildMedia
 		];
-		var channelTypesPredicate = import_shapeshift11.s.array(import_shapeshift11.s.union(allowedChannelTypes.map((type) => import_shapeshift11.s.literal(type))));
+		var channelTypesPredicate = import_shapeshift12.s.array(import_shapeshift12.s.union(allowedChannelTypes.map((type) => import_shapeshift12.s.literal(type))));
 		var ApplicationCommandOptionChannelTypesMixin = class {
 		  static {
 		    __name(this, "ApplicationCommandOptionChannelTypesMixin");
@@ -65098,7 +66169,7 @@ function requireDist$2 () {
 		], SlashCommandChannelOption);
 
 		// src/interactions/slashCommands/options/integer.ts
-		var import_shapeshift14 = /*@__PURE__*/ requireCjs();
+		var import_shapeshift15 = /*@__PURE__*/ requireCjs();
 		var import_v1037 = requireV10();
 		var import_ts_mixer2 = require$$5;
 
@@ -65118,8 +66189,8 @@ function requireDist$2 () {
 		};
 
 		// src/interactions/slashCommands/mixins/ApplicationCommandOptionWithAutocompleteMixin.ts
-		var import_shapeshift12 = /*@__PURE__*/ requireCjs();
-		var booleanPredicate2 = import_shapeshift12.s.boolean();
+		var import_shapeshift13 = /*@__PURE__*/ requireCjs();
+		var booleanPredicate2 = import_shapeshift13.s.boolean();
 		var ApplicationCommandOptionWithAutocompleteMixin = class {
 		  static {
 		    __name(this, "ApplicationCommandOptionWithAutocompleteMixin");
@@ -65150,14 +66221,14 @@ function requireDist$2 () {
 		};
 
 		// src/interactions/slashCommands/mixins/ApplicationCommandOptionWithChoicesMixin.ts
-		var import_shapeshift13 = /*@__PURE__*/ requireCjs();
+		var import_shapeshift14 = /*@__PURE__*/ requireCjs();
 		var import_v1036 = requireV10();
-		var stringPredicate = import_shapeshift13.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(100);
-		var numberPredicate = import_shapeshift13.s.number().greaterThan(Number.NEGATIVE_INFINITY).lessThan(Number.POSITIVE_INFINITY);
-		var choicesPredicate = import_shapeshift13.s.object({
+		var stringPredicate = import_shapeshift14.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(100);
+		var numberPredicate = import_shapeshift14.s.number().greaterThan(Number.NEGATIVE_INFINITY).lessThan(Number.POSITIVE_INFINITY);
+		var choicesPredicate = import_shapeshift14.s.object({
 		  name: stringPredicate,
 		  name_localizations: localizationMapPredicate,
-		  value: import_shapeshift13.s.union([stringPredicate, numberPredicate])
+		  value: import_shapeshift14.s.union([stringPredicate, numberPredicate])
 		}).array();
 		var ApplicationCommandOptionWithChoicesMixin = class {
 		  static {
@@ -65216,7 +66287,7 @@ function requireDist$2 () {
 		};
 
 		// src/interactions/slashCommands/options/integer.ts
-		var numberValidator = import_shapeshift14.s.number().int();
+		var numberValidator = import_shapeshift15.s.number().int();
 		var SlashCommandIntegerOption = class extends ApplicationCommandOptionBase {
 		  /**
 		   * The type of this option.
@@ -65278,10 +66349,10 @@ function requireDist$2 () {
 		};
 
 		// src/interactions/slashCommands/options/number.ts
-		var import_shapeshift15 = /*@__PURE__*/ requireCjs();
+		var import_shapeshift16 = /*@__PURE__*/ requireCjs();
 		var import_v1039 = requireV10();
 		var import_ts_mixer3 = require$$5;
-		var numberValidator2 = import_shapeshift15.s.number();
+		var numberValidator2 = import_shapeshift16.s.number();
 		var SlashCommandNumberOption = class extends ApplicationCommandOptionBase {
 		  /**
 		   * The type of this option.
@@ -65343,11 +66414,11 @@ function requireDist$2 () {
 		};
 
 		// src/interactions/slashCommands/options/string.ts
-		var import_shapeshift16 = /*@__PURE__*/ requireCjs();
+		var import_shapeshift17 = /*@__PURE__*/ requireCjs();
 		var import_v1041 = requireV10();
 		var import_ts_mixer4 = require$$5;
-		var minLengthValidator2 = import_shapeshift16.s.number().greaterThanOrEqual(0).lessThanOrEqual(6e3);
-		var maxLengthValidator2 = import_shapeshift16.s.number().greaterThanOrEqual(1).lessThanOrEqual(6e3);
+		var minLengthValidator2 = import_shapeshift17.s.number().greaterThanOrEqual(0).lessThanOrEqual(6e3);
+		var maxLengthValidator2 = import_shapeshift17.s.number().greaterThanOrEqual(1).lessThanOrEqual(6e3);
 		var SlashCommandStringOption = class extends ApplicationCommandOptionBase {
 		  /**
 		   * The type of this option.
@@ -65705,11 +66776,11 @@ function requireDist$2 () {
 		  validateRequiredParameters: () => validateRequiredParameters4,
 		  validateType: () => validateType
 		});
-		var import_shapeshift17 = /*@__PURE__*/ requireCjs();
+		var import_shapeshift18 = /*@__PURE__*/ requireCjs();
 		var import_v1044 = requireV10();
-		var namePredicate2 = import_shapeshift17.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(32).regex(/\S/).setValidationEnabled(isValidationEnabled);
-		var typePredicate = import_shapeshift17.s.union([import_shapeshift17.s.literal(import_v1044.ApplicationCommandType.User), import_shapeshift17.s.literal(import_v1044.ApplicationCommandType.Message)]).setValidationEnabled(isValidationEnabled);
-		var booleanPredicate3 = import_shapeshift17.s.boolean();
+		var namePredicate2 = import_shapeshift18.s.string().lengthGreaterThanOrEqual(1).lengthLessThanOrEqual(32).regex(/\S/).setValidationEnabled(isValidationEnabled);
+		var typePredicate = import_shapeshift18.s.union([import_shapeshift18.s.literal(import_v1044.ApplicationCommandType.User), import_shapeshift18.s.literal(import_v1044.ApplicationCommandType.Message)]).setValidationEnabled(isValidationEnabled);
+		var booleanPredicate3 = import_shapeshift18.s.boolean();
 		function validateDefaultPermission2(value) {
 		  booleanPredicate3.parse(value);
 		}
@@ -65727,25 +66798,25 @@ function requireDist$2 () {
 		  validateType(type);
 		}
 		__name(validateRequiredParameters4, "validateRequiredParameters");
-		var dmPermissionPredicate2 = import_shapeshift17.s.boolean().nullish();
+		var dmPermissionPredicate2 = import_shapeshift18.s.boolean().nullish();
 		function validateDMPermission2(value) {
 		  dmPermissionPredicate2.parse(value);
 		}
 		__name(validateDMPermission2, "validateDMPermission");
-		var memberPermissionPredicate2 = import_shapeshift17.s.union([
-		  import_shapeshift17.s.bigint().transform((value) => value.toString()),
-		  import_shapeshift17.s.number().safeInt().transform((value) => value.toString()),
-		  import_shapeshift17.s.string().regex(/^\d+$/)
+		var memberPermissionPredicate2 = import_shapeshift18.s.union([
+		  import_shapeshift18.s.bigint().transform((value) => value.toString()),
+		  import_shapeshift18.s.number().safeInt().transform((value) => value.toString()),
+		  import_shapeshift18.s.string().regex(/^\d+$/)
 		]).nullish();
 		function validateDefaultMemberPermissions2(permissions) {
 		  return memberPermissionPredicate2.parse(permissions);
 		}
 		__name(validateDefaultMemberPermissions2, "validateDefaultMemberPermissions");
-		var contextsPredicate2 = import_shapeshift17.s.array(
-		  import_shapeshift17.s.nativeEnum(import_v1044.InteractionContextType).setValidationEnabled(isValidationEnabled)
+		var contextsPredicate2 = import_shapeshift18.s.array(
+		  import_shapeshift18.s.nativeEnum(import_v1044.InteractionContextType).setValidationEnabled(isValidationEnabled)
 		);
-		var integrationTypesPredicate2 = import_shapeshift17.s.array(
-		  import_shapeshift17.s.nativeEnum(import_v1044.ApplicationIntegrationType).setValidationEnabled(isValidationEnabled)
+		var integrationTypesPredicate2 = import_shapeshift18.s.array(
+		  import_shapeshift18.s.nativeEnum(import_v1044.ApplicationIntegrationType).setValidationEnabled(isValidationEnabled)
 		);
 
 		// src/interactions/contextMenuCommands/ContextMenuCommandBuilder.ts
@@ -65926,7 +66997,7 @@ function requireDist$2 () {
 		__name(embedLength, "embedLength");
 
 		// src/index.ts
-		var version = "1.14.1";
+		var version = "1.15.0";
 		
 	} (dist$2));
 	return dist$2.exports;
@@ -69144,6 +70215,8 @@ function requireComponents () {
 	 * @property {string} customId The custom id of the file upload
 	 * @property {number} [minValues] The minimum number of files that must be uploaded (0-10)
 	 * @property {number} [maxValues] The maximum number of files that can be uploaded (1-10)
+	 * @property {FileUploadType[]} [fileTypes] The allowed types of files that can be uploaded (maximum of 10).
+	 * When only using extensions, include `.jpg` for images and both `.mp4` and `.mov` for videos for mobile compatibility
 	 * @property {boolean} [required] Whether this component is required in modals
 	 */
 
@@ -77366,6 +78439,9 @@ function requireBaseGuildTextChannel () {
 	   * required if `targetType` is {@link InviteTargetType.Stream}, the application must have the
 	   * {@link InviteTargetType.EmbeddedApplication} flag
 	   * @property {InviteTargetType} [targetType] The type of the target for this voice channel invite
+	   * @property {UserResolvable[]|BufferResolvable} [targetUsersFile] An array of users or a CSV file
+	   * with a single column of user ids for all the users able to accept this invite
+	   * @property {RoleResolvable[]} [roles] The roles in the guild given to users that accept this invite
 	   * @property {string} [reason] The reason for creating the invite
 	   */
 
@@ -82414,6 +83490,7 @@ function requireChannelSelectMenuInteraction () {
 
 	const { Collection } = requireDist$4();
 	const MessageComponentInteraction = requireMessageComponentInteraction();
+	const { resolveInteractionChannel } = requireUtil();
 
 	/**
 	 * Represents a {@link ComponentType.ChannelSelect} select menu interaction.
@@ -82437,7 +83514,7 @@ function requireChannelSelectMenuInteraction () {
 	    this.channels = new Collection();
 
 	    for (const channel of Object.values(resolved?.channels ?? {})) {
-	      this.channels.set(channel.id, this.client.channels._add(channel, this.guild) ?? channel);
+	      this.channels.set(channel.id, resolveInteractionChannel(this.client, this.guild, channel));
 	    }
 	  }
 	}
@@ -82457,6 +83534,7 @@ function requireCommandInteraction () {
 	const BaseInteraction = requireBaseInteraction();
 	const InteractionWebhook = requireInteractionWebhook();
 	const InteractionResponses = requireInteractionResponses();
+	const { resolveInteractionChannel } = requireUtil();
 
 	/**
 	 * Represents a command interaction.
@@ -82590,7 +83668,7 @@ function requireCommandInteraction () {
 	      if (member) result.member = this.guild?.members._add({ user, ...member }) ?? member;
 
 	      const channel = resolved.channels?.[option.value];
-	      if (channel) result.channel = this.client.channels._add(channel, this.guild) ?? channel;
+	      if (channel) result.channel = resolveInteractionChannel(this.client, this.guild, channel);
 
 	      const role = resolved.roles?.[option.value];
 	      if (role) result.role = this.guild?.roles._add(role) ?? role;
@@ -83136,7 +84214,7 @@ function requireModalSubmitInteraction () {
 	const InteractionWebhook = requireInteractionWebhook();
 	const ModalSubmitFields = requireModalSubmitFields();
 	const InteractionResponses = requireInteractionResponses();
-	const { transformResolved } = requireUtil();
+	const { resolveInteractionChannel, transformResolved } = requireUtil();
 
 	const getMessage = lazy(() => requireMessage().Message);
 	const getAttachment = lazy(() => requireAttachment());
@@ -83336,7 +84414,7 @@ function requireModalSubmitInteraction () {
 
 	          for (const [id, apiChannel] of Object.entries(channels)) {
 	            if (valueSet.has(id)) {
-	              data.channels.set(id, client.channels._add(apiChannel, guild) ?? apiChannel);
+	              data.channels.set(id, resolveInteractionChannel(client, guild, apiChannel));
 	            }
 	          }
 	        }
@@ -85666,6 +86744,11 @@ function requireBufferUtil () {
 	if (hasRequiredBufferUtil) return bufferUtil.exports;
 	hasRequiredBufferUtil = 1;
 
+	const { websocketMask, websocketUnmask } = http;
+	const {
+	  types: { isAnyArrayBuffer }
+	} = require$$6$1;
+
 	const { EMPTY_BUFFER } = requireConstants();
 
 	const FastBuffer = Buffer[Symbol.species];
@@ -85757,7 +86840,7 @@ function requireBufferUtil () {
 
 	  let buf;
 
-	  if (data instanceof ArrayBuffer) {
+	  if (isAnyArrayBuffer(data)) {
 	    buf = new FastBuffer(data);
 	  } else if (ArrayBuffer.isView(data)) {
 	    buf = new FastBuffer(data.buffer, data.byteOffset, data.byteLength);
@@ -85777,8 +86860,17 @@ function requireBufferUtil () {
 	  unmask: _unmask
 	};
 
-	/* istanbul ignore else  */
-	if (!process.env.WS_NO_BUFFER_UTIL) {
+	if (websocketMask) {
+	  bufferUtil.exports.mask = function (source, mask, output, offset, length) {
+	    if (length < 24) _mask(source, mask, output, offset, length);
+	    else websocketMask(source, mask, output, offset, length);
+	  };
+
+	  bufferUtil.exports.unmask = function (buffer, mask) {
+	    if (buffer.length < 24) _unmask(buffer, mask);
+	    else websocketUnmask(buffer, mask);
+	  };
+	} /* istanbul ignore else  */ else if (!process.env.WS_NO_BUFFER_UTIL) {
 	  try {
 	    const bufferUtil$1 = require('bufferutil');
 
@@ -85881,6 +86973,7 @@ function requirePermessageDeflate () {
 	const kCallback = Symbol('callback');
 	const kBuffers = Symbol('buffers');
 	const kError = Symbol('error');
+	const windowBitsRegex = /^(?:[89]|1[0-5])$/;
 
 	//
 	// We limit zlib concurrency, which prevents severe memory fragmentation
@@ -85976,7 +87069,7 @@ function requirePermessageDeflate () {
 	  /**
 	   * Accept an extension negotiation offer/response.
 	   *
-	   * @param {Array} configurations The extension negotiation offers/reponse
+	   * @param {Array} configurations The extension negotiation offers/response
 	   * @return {Object} Accepted configuration
 	   * @public
 	   */
@@ -86107,7 +87200,7 @@ function requirePermessageDeflate () {
 	  /**
 	   * Normalize parameters.
 	   *
-	   * @param {Array} configurations The extension negotiation offers/reponse
+	   * @param {Array} configurations The extension negotiation offers/response
 	   * @return {Array} The offers/response with normalized parameters
 	   * @private
 	   */
@@ -86124,26 +87217,24 @@ function requirePermessageDeflate () {
 
 	        if (key === 'client_max_window_bits') {
 	          if (value !== true) {
-	            const num = +value;
-	            if (!Number.isInteger(num) || num < 8 || num > 15) {
+	            if (!windowBitsRegex.test(value)) {
 	              throw new TypeError(
 	                `Invalid value for parameter "${key}": ${value}`
 	              );
 	            }
-	            value = num;
+	            value = +value;
 	          } else if (!this._isServer) {
 	            throw new TypeError(
 	              `Invalid value for parameter "${key}": ${value}`
 	            );
 	          }
 	        } else if (key === 'server_max_window_bits') {
-	          const num = +value;
-	          if (!Number.isInteger(num) || num < 8 || num > 15) {
+	          if (!windowBitsRegex.test(value)) {
 	            throw new TypeError(
 	              `Invalid value for parameter "${key}": ${value}`
 	            );
 	          }
-	          value = num;
+	          value = +value;
 	        } else if (
 	          key === 'client_no_context_takeover' ||
 	          key === 'server_no_context_takeover'
@@ -86778,7 +87869,23 @@ function requireReceiver () {
 	      return;
 	    }
 
-	    const buf = this.consume(2);
+	    let buf = this._buffers[0];
+
+	    if (buf.length > 2) {
+	      //
+	      // Only advance `this._buffers[0]` by 2 bytes. The first 2 bytes can
+	      // be read directly from `buf` without allocating another buffer via
+	      // `this.consume(2)`.
+	      //
+	      this._bufferedBytes -= 2;
+	      this._buffers[0] = new FastBuffer(
+	        buf.buffer,
+	        buf.byteOffset + 2,
+	        buf.length - 2
+	      );
+	    } else {
+	      buf = this.consume(2);
+	    }
 
 	    if ((buf[0] & 0x30) !== 0x00) {
 	      const error = this.createError(
@@ -87062,6 +88169,14 @@ function requireReceiver () {
 	        unmask(data, this._mask);
 	      }
 	    }
+
+	    //
+	    // The mask is a view into the buffer the stream delivered, which is commonly
+	    // 64 KiB, and it is not needed once the payload above has been unmasked.
+	    // Leaving it set would pin that whole buffer until the next frame arrives,
+	    // which on an idle connection can be indefinitely.
+	    //
+	    this._mask = undefined;
 
 	    if (this._opcode > 0x07) {
 	      this.controlMessage(data, cb);
@@ -87471,7 +88586,9 @@ function requireSender () {
 	      target.writeUIntBE(dataLength, 4, 6);
 	    }
 
-	    if (!options.mask) return [target, data];
+	    if (!options.mask) {
+	      return dataLength ? [target, data] : [target];
+	    }
 
 	    target[1] |= 0x80;
 	    target[offset - 4] = mask[0];
@@ -87479,6 +88596,7 @@ function requireSender () {
 	    target[offset - 2] = mask[2];
 	    target[offset - 1] = mask[3];
 
+	    if (!dataLength) return [target];
 	    if (skipMasking) return [target, data];
 
 	    if (merge) {
@@ -88450,10 +89568,11 @@ function requireWebsocket () {
 	const https$1 = https;
 	const http$1 = http;
 	const net = require$$0$c;
+	const querystring = require$$4$1;
 	const tls = require$$1$2;
 	const { randomBytes, createHash } = crypto;
 	const { Duplex, Readable } = require$$0$b;
-	const { URL } = require$$7$1;
+	const { URL } = require$$8$1;
 
 	const PerMessageDeflate = requirePermessageDeflate();
 	const Receiver = requireReceiver();
@@ -88519,22 +89638,42 @@ function requireWebsocket () {
 	      this._redirects = 0;
 
 	      if (protocols === undefined) {
-	        protocols = [];
+	        if (!options || options.protocols === undefined) {
+	          protocols = [];
+	        } else if (Array.isArray(options.protocols)) {
+	          protocols = options.protocols;
+	        } else {
+	          protocols = [options.protocols];
+	        }
 	      } else if (!Array.isArray(protocols)) {
 	        if (typeof protocols === 'object' && protocols !== null) {
 	          options = protocols;
-	          protocols = [];
+
+	          if (options.protocols === undefined) {
+	            protocols = [];
+	          } else if (Array.isArray(options.protocols)) {
+	            protocols = options.protocols;
+	          } else {
+	            protocols = [options.protocols];
+	          }
 	        } else {
 	          protocols = [protocols];
 	        }
 	      }
 
-	      initAsClient(this, address, protocols, options);
+	      options = initAsClient(this, address, protocols, options);
 	    } else {
-	      this._autoPong = options.autoPong;
-	      this._closeTimeout = options.closeTimeout;
 	      this._isServer = true;
 	    }
+
+	    if (options.autoPong) {
+	      this._autoPong = true;
+	      this._autoPongComplete = () => autoPongComplete(this);
+	      this._pendingAutoPongs = 0;
+	      this._maxPendingAutoPongs = options.maxPendingAutoPongs | 0;
+	    }
+
+	    this._closeTimeout = options.closeTimeout;
 	  }
 
 	  /**
@@ -88762,7 +89901,6 @@ function requireWebsocket () {
 	      return;
 	    }
 
-	    this._readyState = WebSocket.CLOSING;
 	    this._sender.close(code, data, !this._isServer, (err) => {
 	      //
 	      // This error is handled by the `'error'` listener on the socket. We only
@@ -88780,6 +89918,7 @@ function requireWebsocket () {
 	      }
 	    });
 
+	    this._readyState = WebSocket.CLOSING;
 	    setCloseTimer(this);
 	  }
 
@@ -89096,6 +90235,8 @@ function requireWebsocket () {
 	 *     fragments
 	 * @param {Number} [options.maxPayload=104857600] The maximum allowed message
 	 *     size
+	 * @param {Number} [options.maxPendingAutoPongs=60] The maximum number of
+	 *     pending automatic pongs
 	 * @param {Number} [options.maxRedirects=10] The maximum number of redirects
 	 *     allowed
 	 * @param {String} [options.origin] Value of the `Origin` or
@@ -89106,6 +90247,7 @@ function requireWebsocket () {
 	 *     `Sec-WebSocket-Version` header
 	 * @param {Boolean} [options.skipUTF8Validation=false] Specifies whether or
 	 *     not to skip UTF-8 validation for text and close messages
+	 * @return {Object} The resolved options object used for initialization
 	 * @private
 	 */
 	function initAsClient(websocket, address, protocols, options) {
@@ -89117,6 +90259,7 @@ function requireWebsocket () {
 	    maxBufferedChunks: 256 * 1024,
 	    maxFragments: 16 * 1024,
 	    maxPayload: 100 * 1024 * 1024,
+	    maxPendingAutoPongs: 60,
 	    skipUTF8Validation: false,
 	    perMessageDeflate: true,
 	    followRedirects: false,
@@ -89125,15 +90268,13 @@ function requireWebsocket () {
 	    socketPath: undefined,
 	    hostname: undefined,
 	    protocol: undefined,
+	    protocols: undefined,
 	    timeout: undefined,
 	    method: 'GET',
 	    host: undefined,
 	    path: undefined,
 	    port: undefined
 	  };
-
-	  websocket._autoPong = opts.autoPong;
-	  websocket._closeTimeout = opts.closeTimeout;
 
 	  if (!protocolVersions.includes(opts.protocolVersion)) {
 	    throw new RangeError(
@@ -89154,10 +90295,9 @@ function requireWebsocket () {
 	    }
 	  }
 
-	  if (parsedUrl.protocol === 'http:') {
-	    parsedUrl.protocol = 'ws:';
-	  } else if (parsedUrl.protocol === 'https:') {
-	    parsedUrl.protocol = 'wss:';
+	  if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') {
+	    parsedUrl = new URL(parsedUrl);
+	    parsedUrl.protocol = parsedUrl.protocol === 'http:' ? 'ws:' : 'wss:';
 	  }
 
 	  websocket._url = parsedUrl.href;
@@ -89245,14 +90385,22 @@ function requireWebsocket () {
 	    }
 	  }
 	  if (parsedUrl.username || parsedUrl.password) {
-	    opts.auth = `${parsedUrl.username}:${parsedUrl.password}`;
+	    const username = querystring.unescape(parsedUrl.username);
+	    const password = querystring.unescape(parsedUrl.password);
+
+	    opts.auth = `${username}:${password}`;
 	  }
 
 	  if (isIpcUrl) {
-	    const parts = opts.path.split(':');
+	    const i = opts.path.indexOf(':');
 
-	    opts.socketPath = parts[0];
-	    opts.path = parts[1];
+	    if (i === -1) {
+	      opts.socketPath = opts.path;
+	      opts.path = '';
+	    } else {
+	      opts.socketPath = opts.path.slice(0, i);
+	      opts.path = opts.path.slice(i + 1);
+	    }
 	  }
 
 	  let req;
@@ -89311,7 +90459,19 @@ function requireWebsocket () {
 	        'Basic ' + Buffer.from(opts.auth).toString('base64');
 	    }
 
-	    req = websocket._req = request(opts);
+	    try {
+	      req = websocket._req = request(opts);
+	    } catch (err) {
+	      if (websocket._redirects === 0) throw err;
+
+	      //
+	      // The request is created in a listener of the `'response'` event when
+	      // following a redirect. Emit the error instead of throwing it as it could
+	      // not be caught otherwise.
+	      //
+	      emitErrorAndClose(websocket, err);
+	      return;
+	    }
 
 	    if (websocket._redirects) {
 	      //
@@ -89485,13 +90645,15 @@ function requireWebsocket () {
 	  } else {
 	    req.end();
 	  }
+
+	  return opts;
 	}
 
 	/**
 	 * Emit the `'error'` and `'close'` events.
 	 *
 	 * @param {WebSocket} websocket The WebSocket instance
-	 * @param {Error} The error to emit
+	 * @param {Error} err The error to emit
 	 * @private
 	 */
 	function emitErrorAndClose(websocket, err) {
@@ -89613,8 +90775,19 @@ function requireWebsocket () {
 	  const websocket = this[kWebSocket];
 
 	  websocket._closeFrameReceived = true;
-	  websocket._closeMessage = reason;
 	  websocket._closeCode = code;
+
+	  //
+	  // The reason is a view into the buffer the socket delivered. Copy it so that
+	  // the `WebSocket` does not keep that buffer alive. The copy is not pooled
+	  // because a pooled one would keep the pool alive in the same way.
+	  //
+	  if (reason.length === 0) {
+	    websocket._closeMessage = EMPTY_BUFFER;
+	  } else {
+	    websocket._closeMessage = Buffer.allocUnsafeSlow(reason.length);
+	    websocket._closeMessage.set(reason);
+	  }
 
 	  if (websocket._socket[kWebSocket] === undefined) return;
 
@@ -89692,8 +90865,29 @@ function requireWebsocket () {
 	function receiverOnPing(data) {
 	  const websocket = this[kWebSocket];
 
-	  if (websocket._autoPong) websocket.pong(data, !this._isServer, NOOP);
+	  if (websocket._autoPong && websocket.readyState === WebSocket.OPEN) {
+	    if (
+	      websocket._maxPendingAutoPongs > 0 &&
+	      websocket._pendingAutoPongs >= websocket._maxPendingAutoPongs
+	    ) {
+	      websocket.terminate();
+	    } else {
+	      websocket._pendingAutoPongs++;
+	      websocket.pong(data, !this._isServer, websocket._autoPongComplete);
+	    }
+	  }
+
 	  websocket.emit('ping', data);
+	}
+
+	/**
+	 * The callback for automatic pong responses.
+	 *
+	 * @param {WebSocket} websocket The WebSocket instance
+	 * @private
+	 */
+	function autoPongComplete(websocket) {
+	  websocket._pendingAutoPongs--;
 	}
 
 	/**
@@ -89719,7 +90913,7 @@ function requireWebsocket () {
 	/**
 	 * The `Sender` error event handler.
 	 *
-	 * @param {Error} The error
+	 * @param {Error} err The error
 	 * @private
 	 */
 	function senderOnError(err) {
@@ -90148,6 +91342,8 @@ function requireWebsocketServer () {
 	   *     fragments
 	   * @param {Number} [options.maxPayload=104857600] The maximum allowed message
 	   *     size
+	   * @param {Number} [options.maxPendingAutoPongs=60] The maximum number of
+	   *     pending automatic pongs
 	   * @param {Boolean} [options.noServer=false] Enable no server mode
 	   * @param {String} [options.path] Accept only connections matching this path
 	   * @param {(Boolean|Object)} [options.perMessageDeflate=false] Enable/disable
@@ -90171,6 +91367,7 @@ function requireWebsocketServer () {
 	      maxBufferedChunks: 256 * 1024,
 	      maxFragments: 16 * 1024,
 	      maxPayload: 100 * 1024 * 1024,
+	      maxPendingAutoPongs: 60,
 	      skipUTF8Validation: false,
 	      perMessageDeflate: false,
 	      handleProtocols: null,
@@ -90345,7 +91542,7 @@ function requireWebsocketServer () {
 
 	    const key = req.headers['sec-websocket-key'];
 	    const upgrade = req.headers.upgrade;
-	    const version = +req.headers['sec-websocket-version'];
+	    const version = req.headers['sec-websocket-version'];
 
 	    if (req.method !== 'GET') {
 	      const message = 'Invalid HTTP method';
@@ -90365,7 +91562,7 @@ function requireWebsocketServer () {
 	      return;
 	    }
 
-	    if (version !== 13 && version !== 8) {
+	    if (version !== '13' && version !== '8') {
 	      const message = 'Missing or invalid Sec-WebSocket-Version header';
 	      abortHandshakeOrEmitwsClientError(this, req, socket, 400, message, {
 	        'Sec-WebSocket-Version': '13, 8'
@@ -90425,7 +91622,7 @@ function requireWebsocketServer () {
 	    if (this.options.verifyClient) {
 	      const info = {
 	        origin:
-	          req.headers[`${version === 8 ? 'sec-websocket-origin' : 'origin'}`],
+	          req.headers[`${version === '8' ? 'sec-websocket-origin' : 'origin'}`],
 	        secure: !!(req.socket.authorized || req.socket.encrypted),
 	        req
 	      };
@@ -91156,7 +92353,7 @@ function requireDist () {
 	var import_node_events2 = events$1;
 	var import_node_timers = require$$5$6;
 	var import_promises2 = require$$6$2;
-	var import_node_url = require$$7$1;
+	var import_node_url = require$$8$1;
 	var import_node_util = require$$6$1;
 	var import_node_zlib = require$$0$9;
 	var import_collection5 = requireDist$1();
@@ -96770,12 +97967,14 @@ function requireGuildInviteManager () {
 	if (hasRequiredGuildInviteManager) return GuildInviteManager_1;
 	hasRequiredGuildInviteManager = 1;
 
+	const { Buffer } = require$$0$1;
 	const { Collection } = requireDist$4();
 	const { Routes } = requireV10();
 	const CachedManager = requireCachedManager();
 	const { DiscordjsError, ErrorCodes } = requireErrors();
 	const Invite = requireInvite();
-	const { resolveInviteCode } = requireDataResolver();
+	const { resolveInviteCode, resolveInviteTargetUsersFile } = requireDataResolver();
+	const { _transformAPIInviteTargetUsersJobStatus } = requireTransformers();
 
 	/**
 	 * Manages API methods for GuildInvites and stores their cache.
@@ -96854,6 +98053,18 @@ function requireGuildInviteManager () {
 	   * @property {GuildInvitableChannelResolvable} [channelId]
 	   * The channel to fetch all invites from
 	   * @property {boolean} [cache=true] Whether or not to cache the fetched invites
+	   */
+
+	  /**
+	   * Job status for target users of an invite
+	   *
+	   * @typedef {Object} TargetUsersJobStatusForInvite
+	   * @property {InviteTargetUsersJobStatus} status The status of job processing the users
+	   * @property {number} totalUsers The total number of users provided in the list
+	   * @property {number} processedUsers The total number of users processed so far
+	   * @property {Date|null} createdAt The time when the job was created
+	   * @property {Date|null} completedAt The time when the job was successfully completed
+	   * @property {string|null} errorMessage The error message if the job failed
 	   */
 
 	  /**
@@ -96938,7 +98149,7 @@ function requireGuildInviteManager () {
 
 	  /**
 	   * Create an invite to the guild from the provided channel.
-	   * @param {GuildInvitableChannelResolvable} channel The options for creating the invite from a channel.
+	   * @param {GuildInvitableChannelResolvable} channel The channel where the invite should be created.
 	   * @param {InviteCreateOptions} [options={}] The options for creating the invite from a channel.
 	   * @returns {Promise<Invite>}
 	   * @example
@@ -96949,22 +98160,44 @@ function requireGuildInviteManager () {
 	   */
 	  async create(
 	    channel,
-	    { temporary, maxAge, maxUses, unique, targetUser, targetApplication, targetType, reason } = {},
+	    {
+	      temporary,
+	      maxAge,
+	      maxUses,
+	      unique,
+	      targetUser,
+	      targetApplication,
+	      targetType,
+	      roles,
+	      targetUsersFile,
+	      reason,
+	    } = {},
 	  ) {
 	    const id = this.guild.channels.resolveId(channel);
 	    if (!id) throw new DiscordjsError(ErrorCodes.GuildChannelResolve);
-
+	    const options = {
+	      temporary,
+	      max_age: maxAge,
+	      max_uses: maxUses,
+	      unique,
+	      target_user_id: this.client.users.resolveId(targetUser),
+	      target_application_id: targetApplication?.id ?? targetApplication?.applicationId ?? targetApplication,
+	      role_ids: roles?.map(role => this.guild.roles.resolveId(role)),
+	      target_type: targetType,
+	    };
 	    const invite = await this.client.rest.post(Routes.channelInvites(id), {
-	      body: {
-	        temporary,
-	        max_age: maxAge,
-	        max_uses: maxUses,
-	        unique,
-	        target_user_id: this.client.users.resolveId(targetUser),
-	        target_application_id: targetApplication?.id ?? targetApplication?.applicationId ?? targetApplication,
-	        target_type: targetType,
-	      },
+	      body: options,
 	      reason,
+	      files: targetUsersFile
+	        ? [
+	            {
+	              key: 'target_users_file',
+	              data: await resolveInviteTargetUsersFile(this.client, targetUsersFile),
+	              name: 'users.csv',
+	              contentType: 'text/csv',
+	            },
+	          ]
+	        : [],
 	    });
 	    return new Invite(this.client, invite);
 	  }
@@ -96979,6 +98212,54 @@ function requireGuildInviteManager () {
 	    const code = resolveInviteCode(invite);
 
 	    await this.client.rest.delete(Routes.invite(code), { reason });
+	  }
+
+	  /**
+	   * Get target users for an invite.
+	   *
+	   * @param {InviteResolvable} invite The invite to get the target users
+	   * @returns {Promise<Buffer>} The csv file containing target users
+	   */
+	  async fetchTargetUsers(invite) {
+	    const code = resolveInviteCode(invite);
+	    const arrayBuff = await this.client.rest.get(Routes.inviteTargetUsers(code));
+
+	    return Buffer.from(arrayBuff);
+	  }
+
+	  /**
+	   * Updates target users for an invite.
+	   *
+	   * @param {InviteResolvable} invite The invite to update the target users
+	   * @param {UserResolvable[]|BufferResolvable} targetUsersFile An array of users or a CSV file
+	   * with a single column of user ids for all the users able to accept this invite
+	   * @returns {Promise<void>}
+	   */
+	  async updateTargetUsers(invite, targetUsersFile) {
+	    const code = resolveInviteCode(invite);
+
+	    await this.client.rest.put(Routes.inviteTargetUsers(code), {
+	      files: [
+	        {
+	          key: 'target_users_file',
+	          data: await resolveInviteTargetUsersFile(this.client, targetUsersFile),
+	          name: 'users.csv',
+	          contentType: 'text/csv',
+	        },
+	      ],
+	    });
+	  }
+
+	  /**
+	   * Get status of the job processing target users of an invite.
+	   *
+	   * @param {InviteResolvable} invite The invite to get the target users for
+	   * @returns {Promise<TargetUsersJobStatusForInvite>} The target users
+	   */
+	  async fetchTargetUsersJobStatus(invite) {
+	    const code = resolveInviteCode(invite);
+	    const job = await this.client.rest.get(Routes.inviteTargetUsersJobStatus(code));
+	    return _transformAPIInviteTargetUsersJobStatus(job);
 	  }
 	}
 
@@ -103663,7 +104944,7 @@ function requireShard () {
 	const path$1 = path;
 	const process = require$$0$8;
 	const { setTimeout, clearTimeout } = require$$1$7;
-	const { setTimeout: sleep } = require$$4$1;
+	const { setTimeout: sleep } = require$$4$2;
 	const { SHARE_ENV } = require$$5$2;
 	const { DiscordjsError, ErrorCodes } = requireErrors();
 	const ShardEvents = requireShardEvents();
@@ -104153,7 +105434,7 @@ function requireShardingManager () {
 	const fs = fs$1;
 	const path$1 = path;
 	const process = require$$0$8;
-	const { setTimeout: sleep } = require$$4$1;
+	const { setTimeout: sleep } = require$$4$2;
 	const { Collection } = requireDist$4();
 	const Shard = requireShard();
 	const { DiscordjsError, DiscordjsTypeError, DiscordjsRangeError, ErrorCodes } = requireErrors();
@@ -105502,6 +106783,7 @@ function requireSrc () {
 		exports.BaseGuildEmoji = requireBaseGuildEmoji();
 		exports.BaseGuildTextChannel = requireBaseGuildTextChannel();
 		exports.BaseGuildVoiceChannel = requireBaseGuildVoiceChannel();
+		exports.BaseRole = requireBaseRole();
 		exports.ButtonBuilder = requireButtonBuilder();
 		exports.ButtonComponent = requireButtonComponent();
 		exports.ButtonInteraction = requireButtonInteraction();
@@ -105551,6 +106833,7 @@ function requireSrc () {
 		exports.Invite = requireInvite();
 		exports.InviteStageInstance = requireInviteStageInstance();
 		exports.InviteGuild = requireInviteGuild();
+		exports.InviteRole = requireInviteRole();
 		exports.LabelComponent = requireLabelComponent();
 		exports.Message = requireMessage().Message;
 		exports.Attachment = requireAttachment();
@@ -105658,9 +106941,9 @@ const isAlias = (node) => !!node && typeof node === 'object' && node[NODE_TYPE] 
 const isDocument = (node) => !!node && typeof node === 'object' && node[NODE_TYPE] === DOC;
 const isMap = (node) => !!node && typeof node === 'object' && node[NODE_TYPE] === MAP;
 const isPair = (node) => !!node && typeof node === 'object' && node[NODE_TYPE] === PAIR;
-const isScalar$1 = (node) => !!node && typeof node === 'object' && node[NODE_TYPE] === SCALAR$1;
+const isScalar = (node) => !!node && typeof node === 'object' && node[NODE_TYPE] === SCALAR$1;
 const isSeq = (node) => !!node && typeof node === 'object' && node[NODE_TYPE] === SEQ;
-function isCollection$1(node) {
+function isCollection(node) {
     if (node && typeof node === 'object')
         switch (node[NODE_TYPE]) {
             case MAP:
@@ -105680,11 +106963,11 @@ function isNode(node) {
         }
     return false;
 }
-const hasAnchor = (node) => (isScalar$1(node) || isCollection$1(node)) && !!node.anchor;
+const hasAnchor = (node) => (isScalar(node) || isCollection(node)) && !!node.anchor;
 
-const BREAK$1 = Symbol('break visit');
-const SKIP$1 = Symbol('skip children');
-const REMOVE$1 = Symbol('remove node');
+const BREAK = Symbol('break visit');
+const SKIP = Symbol('skip children');
+const REMOVE = Symbol('remove node');
 /**
  * Apply a visitor to an AST node or document.
  *
@@ -105715,11 +106998,11 @@ const REMOVE$1 = Symbol('remove node');
  * and `Node` (alias, map, seq & scalar) targets. Of all these, only the most
  * specific defined one will be used for each node.
  */
-function visit$1(node, visitor) {
+function visit(node, visitor) {
     const visitor_ = initVisitor(visitor);
     if (isDocument(node)) {
         const cd = visit_(null, node.contents, visitor_, Object.freeze([node]));
-        if (cd === REMOVE$1)
+        if (cd === REMOVE)
             node.contents = null;
     }
     else
@@ -105729,11 +107012,11 @@ function visit$1(node, visitor) {
 // namespace using `var`, but then complains about that because
 // `unique symbol` must be `const`.
 /** Terminate visit traversal completely */
-visit$1.BREAK = BREAK$1;
+visit.BREAK = BREAK;
 /** Do not visit the children of the current node */
-visit$1.SKIP = SKIP$1;
+visit.SKIP = SKIP;
 /** Remove the current node */
-visit$1.REMOVE = REMOVE$1;
+visit.REMOVE = REMOVE;
 function visit_(key, node, visitor, path) {
     const ctrl = callVisitor(key, node, visitor, path);
     if (isNode(ctrl) || isPair(ctrl)) {
@@ -105741,15 +107024,15 @@ function visit_(key, node, visitor, path) {
         return visit_(key, ctrl, visitor, path);
     }
     if (typeof ctrl !== 'symbol') {
-        if (isCollection$1(node)) {
+        if (isCollection(node)) {
             path = Object.freeze(path.concat(node));
             for (let i = 0; i < node.items.length; ++i) {
                 const ci = visit_(i, node.items[i], visitor, path);
                 if (typeof ci === 'number')
                     i = ci - 1;
-                else if (ci === BREAK$1)
-                    return BREAK$1;
-                else if (ci === REMOVE$1) {
+                else if (ci === BREAK)
+                    return BREAK;
+                else if (ci === REMOVE) {
                     node.items.splice(i, 1);
                     i -= 1;
                 }
@@ -105758,101 +107041,14 @@ function visit_(key, node, visitor, path) {
         else if (isPair(node)) {
             path = Object.freeze(path.concat(node));
             const ck = visit_('key', node.key, visitor, path);
-            if (ck === BREAK$1)
-                return BREAK$1;
-            else if (ck === REMOVE$1)
+            if (ck === BREAK)
+                return BREAK;
+            else if (ck === REMOVE)
                 node.key = null;
             const cv = visit_('value', node.value, visitor, path);
-            if (cv === BREAK$1)
-                return BREAK$1;
-            else if (cv === REMOVE$1)
-                node.value = null;
-        }
-    }
-    return ctrl;
-}
-/**
- * Apply an async visitor to an AST node or document.
- *
- * Walks through the tree (depth-first) starting from `node`, calling a
- * `visitor` function with three arguments:
- *   - `key`: For sequence values and map `Pair`, the node's index in the
- *     collection. Within a `Pair`, `'key'` or `'value'`, correspondingly.
- *     `null` for the root node.
- *   - `node`: The current node.
- *   - `path`: The ancestry of the current node.
- *
- * The return value of the visitor may be used to control the traversal:
- *   - `Promise`: Must resolve to one of the following values
- *   - `undefined` (default): Do nothing and continue
- *   - `visit.SKIP`: Do not visit the children of this node, continue with next
- *     sibling
- *   - `visit.BREAK`: Terminate traversal completely
- *   - `visit.REMOVE`: Remove the current node, then continue with the next one
- *   - `Node`: Replace the current node, then continue by visiting it
- *   - `number`: While iterating the items of a sequence or map, set the index
- *     of the next step. This is useful especially if the index of the current
- *     node has changed.
- *
- * If `visitor` is a single function, it will be called with all values
- * encountered in the tree, including e.g. `null` values. Alternatively,
- * separate visitor functions may be defined for each `Map`, `Pair`, `Seq`,
- * `Alias` and `Scalar` node. To define the same visitor function for more than
- * one node type, use the `Collection` (map and seq), `Value` (map, seq & scalar)
- * and `Node` (alias, map, seq & scalar) targets. Of all these, only the most
- * specific defined one will be used for each node.
- */
-async function visitAsync(node, visitor) {
-    const visitor_ = initVisitor(visitor);
-    if (isDocument(node)) {
-        const cd = await visitAsync_(null, node.contents, visitor_, Object.freeze([node]));
-        if (cd === REMOVE$1)
-            node.contents = null;
-    }
-    else
-        await visitAsync_(null, node, visitor_, Object.freeze([]));
-}
-// Without the `as symbol` casts, TS declares these in the `visit`
-// namespace using `var`, but then complains about that because
-// `unique symbol` must be `const`.
-/** Terminate visit traversal completely */
-visitAsync.BREAK = BREAK$1;
-/** Do not visit the children of the current node */
-visitAsync.SKIP = SKIP$1;
-/** Remove the current node */
-visitAsync.REMOVE = REMOVE$1;
-async function visitAsync_(key, node, visitor, path) {
-    const ctrl = await callVisitor(key, node, visitor, path);
-    if (isNode(ctrl) || isPair(ctrl)) {
-        replaceNode(key, path, ctrl);
-        return visitAsync_(key, ctrl, visitor, path);
-    }
-    if (typeof ctrl !== 'symbol') {
-        if (isCollection$1(node)) {
-            path = Object.freeze(path.concat(node));
-            for (let i = 0; i < node.items.length; ++i) {
-                const ci = await visitAsync_(i, node.items[i], visitor, path);
-                if (typeof ci === 'number')
-                    i = ci - 1;
-                else if (ci === BREAK$1)
-                    return BREAK$1;
-                else if (ci === REMOVE$1) {
-                    node.items.splice(i, 1);
-                    i -= 1;
-                }
-            }
-        }
-        else if (isPair(node)) {
-            path = Object.freeze(path.concat(node));
-            const ck = await visitAsync_('key', node.key, visitor, path);
-            if (ck === BREAK$1)
-                return BREAK$1;
-            else if (ck === REMOVE$1)
-                node.key = null;
-            const cv = await visitAsync_('value', node.value, visitor, path);
-            if (cv === BREAK$1)
-                return BREAK$1;
-            else if (cv === REMOVE$1)
+            if (cv === BREAK)
+                return BREAK;
+            else if (cv === REMOVE)
                 node.value = null;
         }
     }
@@ -105886,7 +107082,7 @@ function callVisitor(key, node, visitor, path) {
         return visitor.Seq?.(key, node, path);
     if (isPair(node))
         return visitor.Pair?.(key, node, path);
-    if (isScalar$1(node))
+    if (isScalar(node))
         return visitor.Scalar?.(key, node, path);
     if (isAlias(node))
         return visitor.Alias?.(key, node, path);
@@ -105894,7 +107090,7 @@ function callVisitor(key, node, visitor, path) {
 }
 function replaceNode(key, path, node) {
     const parent = path[path.length - 1];
-    if (isCollection$1(parent)) {
+    if (isCollection(parent)) {
         parent.items[key] = node;
     }
     else if (isPair(parent)) {
@@ -106064,7 +107260,7 @@ class Directives {
         let tagNames;
         if (doc && tagEntries.length > 0 && isNode(doc.contents)) {
             const tags = {};
-            visit$1(doc.contents, (_key, node) => {
+            visit(doc.contents, (_key, node) => {
                 if (isNode(node) && node.tag)
                     tags[node.tag] = true;
             });
@@ -106099,7 +107295,7 @@ function anchorIsValid(anchor) {
 }
 function anchorNames(root) {
     const anchors = new Set();
-    visit$1(root, {
+    visit(root, {
         Value(_key, node) {
             if (node.anchor)
                 anchors.add(node.anchor);
@@ -106137,7 +107333,7 @@ function createNodeAnchors(doc, prefix) {
                 const ref = sourceObjects.get(source);
                 if (typeof ref === 'object' &&
                     ref.anchor &&
-                    (isScalar$1(ref.node) || isCollection$1(ref.node))) {
+                    (isScalar(ref.node) || isCollection(ref.node))) {
                     ref.node.anchor = ref.anchor;
                 }
                 else {
@@ -106295,7 +107491,7 @@ class Alias extends NodeBase {
         }
         else {
             nodes = [];
-            visit$1(doc, {
+            visit(doc, {
                 Node: (_key, node) => {
                     if (isAlias(node) || hasAnchor(node))
                         nodes.push(node);
@@ -106366,7 +107562,7 @@ function getAliasCount(doc, node, anchors) {
         const anchor = anchors && source && anchors.get(source);
         return anchor ? anchor.count * anchor.aliasCount : 0;
     }
-    else if (isCollection$1(node)) {
+    else if (isCollection(node)) {
         let count = 0;
         for (const item of node.items) {
             const c = getAliasCount(doc, item, anchors);
@@ -106547,7 +107743,7 @@ let Collection$1 = class Collection extends NodeBase {
         else {
             const [key, ...rest] = path;
             const node = this.get(key, true);
-            if (isCollection$1(node))
+            if (isCollection(node))
                 node.addIn(rest, value);
             else if (node === undefined && this.schema)
                 this.set(key, collectionFromPath(this.schema, rest, value));
@@ -106564,7 +107760,7 @@ let Collection$1 = class Collection extends NodeBase {
         if (rest.length === 0)
             return this.delete(key);
         const node = this.get(key, true);
-        if (isCollection$1(node))
+        if (isCollection(node))
             return node.deleteIn(rest);
         else
             throw new Error(`Expected YAML collection at ${key}. Remaining path: ${rest}`);
@@ -106578,9 +107774,9 @@ let Collection$1 = class Collection extends NodeBase {
         const [key, ...rest] = path;
         const node = this.get(key, true);
         if (rest.length === 0)
-            return !keepScalar && isScalar$1(node) ? node.value : node;
+            return !keepScalar && isScalar(node) ? node.value : node;
         else
-            return isCollection$1(node) ? node.getIn(rest, keepScalar) : undefined;
+            return isCollection(node) ? node.getIn(rest, keepScalar) : undefined;
     }
     hasAllNullValues(allowScalar) {
         return this.items.every(node => {
@@ -106589,7 +107785,7 @@ let Collection$1 = class Collection extends NodeBase {
             const n = node.value;
             return (n == null ||
                 (allowScalar &&
-                    isScalar$1(n) &&
+                    isScalar(n) &&
                     n.value == null &&
                     !n.commentBefore &&
                     !n.comment &&
@@ -106604,7 +107800,7 @@ let Collection$1 = class Collection extends NodeBase {
         if (rest.length === 0)
             return this.has(key);
         const node = this.get(key, true);
-        return isCollection$1(node) ? node.hasIn(rest) : false;
+        return isCollection(node) ? node.hasIn(rest) : false;
     }
     /**
      * Sets a value in this collection. For `!!set`, `value` needs to be a
@@ -106617,7 +107813,7 @@ let Collection$1 = class Collection extends NodeBase {
         }
         else {
             const node = this.get(key, true);
-            if (isCollection$1(node))
+            if (isCollection(node))
                 node.setIn(rest, value);
             else if (node === undefined && this.schema)
                 this.set(key, collectionFromPath(this.schema, rest, value));
@@ -107173,7 +108369,7 @@ function getTagObject(tags, item) {
     }
     let tagObj = undefined;
     let obj;
-    if (isScalar$1(item)) {
+    if (isScalar(item)) {
         obj = item.value;
         let match = tags.filter(t => t.identify?.(obj));
         if (match.length > 1) {
@@ -107199,7 +108395,7 @@ function stringifyProps(node, tagObj, { anchors, doc }) {
     if (!doc.directives)
         return '';
     const props = [];
-    const anchor = (isScalar$1(node) || isCollection$1(node)) && node.anchor;
+    const anchor = (isScalar(node) || isCollection(node)) && node.anchor;
     if (anchor && anchorIsValid(anchor)) {
         anchors.add(anchor);
         props.push(`&${anchor}`);
@@ -107209,7 +108405,7 @@ function stringifyProps(node, tagObj, { anchors, doc }) {
         props.push(doc.directives.tagString(tag));
     return props.join(' ');
 }
-function stringify$2(item, ctx, onComment, onChompKeep) {
+function stringify(item, ctx, onComment, onChompKeep) {
     if (isPair(item))
         return item.toString(ctx, onComment, onChompKeep);
     if (isAlias(item)) {
@@ -107236,12 +108432,12 @@ function stringify$2(item, ctx, onComment, onChompKeep) {
         ctx.indentAtStart = (ctx.indentAtStart ?? 0) + props.length + 1;
     const str = typeof tagObj.stringify === 'function'
         ? tagObj.stringify(node, ctx, onComment, onChompKeep)
-        : isScalar$1(node)
+        : isScalar(node)
             ? stringifyString(node, ctx, onComment, onChompKeep)
             : node.toString(ctx, onComment, onChompKeep);
     if (!props)
         return str;
-    return isScalar$1(node) || str[0] === '{' || str[0] === '['
+    return isScalar(node) || str[0] === '{' || str[0] === '['
         ? `${props} ${str}`
         : `${props}\n${ctx.indent}${str}`;
 }
@@ -107253,7 +108449,7 @@ function stringifyPair({ key, value }, ctx, onComment, onChompKeep) {
         if (keyComment) {
             throw new Error('With simple keys, key nodes cannot have comments');
         }
-        if (isCollection$1(key) || (!isNode(key) && typeof key === 'object')) {
+        if (isCollection(key) || (!isNode(key) && typeof key === 'object')) {
             const msg = 'With simple keys, collection cannot be used as a key value';
             throw new Error(msg);
         }
@@ -107261,8 +108457,8 @@ function stringifyPair({ key, value }, ctx, onComment, onChompKeep) {
     let explicitKey = !simpleKeys &&
         (!key ||
             (keyComment && value == null && !ctx.inFlow) ||
-            isCollection$1(key) ||
-            (isScalar$1(key)
+            isCollection(key) ||
+            (isScalar(key)
                 ? key.type === Scalar.BLOCK_FOLDED || key.type === Scalar.BLOCK_LITERAL
                 : typeof key === 'object'));
     ctx = Object.assign({}, ctx, {
@@ -107272,7 +108468,7 @@ function stringifyPair({ key, value }, ctx, onComment, onChompKeep) {
     });
     let keyCommentDone = false;
     let chompKeep = false;
-    let str = stringify$2(key, ctx, () => (keyCommentDone = true), () => (chompKeep = true));
+    let str = stringify(key, ctx, () => (keyCommentDone = true), () => (chompKeep = true));
     if (!explicitKey && !ctx.inFlow && str.length > 1024) {
         if (simpleKeys)
             throw new Error('With simple keys, single line scalar must not span more than 1024 characters');
@@ -107320,7 +108516,7 @@ function stringifyPair({ key, value }, ctx, onComment, onChompKeep) {
             value = doc.createNode(value);
     }
     ctx.implicitKey = false;
-    if (!explicitKey && !keyComment && isScalar$1(value))
+    if (!explicitKey && !keyComment && isScalar(value))
         ctx.indentAtStart = str.length + 1;
     chompKeep = false;
     if (!indentSeq &&
@@ -107335,7 +108531,7 @@ function stringifyPair({ key, value }, ctx, onComment, onChompKeep) {
         ctx.indent = ctx.indent.substring(2);
     }
     let valueCommentDone = false;
-    const valueStr = stringify$2(value, ctx, () => (valueCommentDone = true), () => (chompKeep = true));
+    const valueStr = stringify(value, ctx, () => (valueCommentDone = true), () => (chompKeep = true));
     let ws = ' ';
     if (keyComment || vsb || vcb) {
         ws = vsb ? '\n' : '';
@@ -107351,7 +108547,7 @@ function stringifyPair({ key, value }, ctx, onComment, onChompKeep) {
             ws += `\n${ctx.indent}`;
         }
     }
-    else if (!explicitKey && isCollection$1(value)) {
+    else if (!explicitKey && isCollection(value)) {
         const vs0 = valueStr[0];
         const nl0 = valueStr.indexOf('\n');
         const hasNewline = nl0 !== -1;
@@ -107416,7 +108612,7 @@ const merge$1 = {
     stringify: () => MERGE_KEY
 };
 const isMergeKey = (ctx, key) => (merge$1.identify(key) ||
-    (isScalar$1(key) &&
+    (isScalar(key) &&
         (!key.type || key.type === Scalar.PLAIN) &&
         merge$1.identify(key.value))) &&
     ctx?.doc.schema.tags.some(tag => tag.tag === merge$1.tag && tag.default);
@@ -107574,7 +108770,7 @@ function stringifyBlockCollection({ comment, items }, ctx, { blockItemPrefix, fl
             }
         }
         chompKeep = false;
-        let str = stringify$2(item, itemCtx, () => (comment = null), () => (chompKeep = true));
+        let str = stringify(item, itemCtx, () => (comment = null), () => (chompKeep = true));
         if (comment)
             str += lineComment(str, itemIndent, commentString(comment));
         if (chompKeep && comment)
@@ -107644,7 +108840,7 @@ function stringifyFlowCollection({ items }, ctx, { flowChars, itemIndent }) {
         }
         if (comment)
             reqNewline = true;
-        let str = stringify$2(item, itemCtx, () => (comment = null));
+        let str = stringify(item, itemCtx, () => (comment = null));
         reqNewline || (reqNewline = lines.length > linesAtValue || str.includes('\n'));
         if (i < items.length - 1) {
             str += ',';
@@ -107694,12 +108890,12 @@ function addCommentBefore({ indent, options: { commentString } }, lines, comment
 }
 
 function findPair(items, key) {
-    const k = isScalar$1(key) ? key.value : key;
+    const k = isScalar(key) ? key.value : key;
     for (const it of items) {
         if (isPair(it)) {
             if (it.key === key || it.key === k)
                 return it;
-            if (isScalar$1(it.key) && it.key.value === k)
+            if (isScalar(it.key) && it.key.value === k)
                 return it;
         }
     }
@@ -107763,7 +108959,7 @@ class YAMLMap extends Collection$1 {
             if (!overwrite)
                 throw new Error(`Key ${_pair.key} already set`);
             // For scalars, keep the old node & its comments and anchors
-            if (isScalar$1(prev.value) && isScalarValue(_pair.value))
+            if (isScalar(prev.value) && isScalarValue(_pair.value))
                 prev.value.value = _pair.value;
             else
                 prev.value = _pair.value;
@@ -107789,7 +108985,7 @@ class YAMLMap extends Collection$1 {
     get(key, keepScalar) {
         const it = findPair(this.items, key);
         const node = it?.value;
-        return (!keepScalar && isScalar$1(node) ? node.value : node) ?? undefined;
+        return (!keepScalar && isScalar(node) ? node.value : node) ?? undefined;
     }
     has(key) {
         return !!findPair(this.items, key);
@@ -107873,7 +109069,7 @@ class YAMLSeq extends Collection$1 {
         if (typeof idx !== 'number')
             return undefined;
         const it = this.items[idx];
-        return !keepScalar && isScalar$1(it) ? it.value : it;
+        return !keepScalar && isScalar(it) ? it.value : it;
     }
     /**
      * Checks if the collection includes a value with the key `key`.
@@ -107897,7 +109093,7 @@ class YAMLSeq extends Collection$1 {
         if (typeof idx !== 'number')
             throw new Error(`Expected a valid index, not ${key}.`);
         const prev = this.items[idx];
-        if (isScalar$1(prev) && isScalarValue(value))
+        if (isScalar(prev) && isScalarValue(value))
             prev.value = value;
         else
             this.items[idx] = value;
@@ -107939,7 +109135,7 @@ class YAMLSeq extends Collection$1 {
     }
 }
 function asItemIndex(key) {
-    let idx = isScalar$1(key) ? key.value : key;
+    let idx = isScalar(key) ? key.value : key;
     if (idx && typeof idx === 'string')
         idx = Number(idx);
     return typeof idx === 'number' && Number.isInteger(idx) && idx >= 0
@@ -108347,7 +109543,7 @@ const omap = {
         const pairs = resolvePairs(seq, onError);
         const seenKeys = [];
         for (const { key } of pairs.items) {
-            if (isScalar$1(key)) {
+            if (isScalar(key)) {
                 if (seenKeys.includes(key.value)) {
                     onError(`Ordered maps must not include duplicate keys: ${key.value}`);
                 }
@@ -108522,7 +109718,7 @@ class YAMLSet extends YAMLMap {
     get(key, keepPair) {
         const pair = findPair(this.items, key);
         return !keepPair && isPair(pair)
-            ? isScalar$1(pair.key)
+            ? isScalar(pair.key)
                 ? pair.key.value
                 : pair.key
             : pair;
@@ -108849,7 +110045,7 @@ function stringifyDocument(doc, options) {
             contentComment = doc.contents.comment;
         }
         const onChompKeep = contentComment ? undefined : () => (chompKeep = true);
-        let body = stringify$2(doc.contents, ctx, () => (contentComment = null), onChompKeep);
+        let body = stringify(doc.contents, ctx, () => (contentComment = null), onChompKeep);
         if (contentComment)
             body += lineComment(body, '', commentString(contentComment));
         if ((body[0] === '|' || body[0] === '>') &&
@@ -108862,7 +110058,7 @@ function stringifyDocument(doc, options) {
             lines.push(body);
     }
     else {
-        lines.push(stringify$2(doc.contents, ctx));
+        lines.push(stringify(doc.contents, ctx));
     }
     if (doc.directives?.docEnd) {
         if (doc.comment) {
@@ -109019,7 +110215,7 @@ class Document {
             sourceObjects
         };
         const node = createNode(value, tag, ctx);
-        if (flow && isCollection$1(node))
+        if (flow && isCollection(node))
             node.flow = true;
         setAnchors();
         return node;
@@ -109062,7 +110258,7 @@ class Document {
      * `true` (collections are always returned intact).
      */
     get(key, keepScalar) {
-        return isCollection$1(this.contents)
+        return isCollection(this.contents)
             ? this.contents.get(key, keepScalar)
             : undefined;
     }
@@ -109073,10 +110269,10 @@ class Document {
      */
     getIn(path, keepScalar) {
         if (isEmptyPath(path))
-            return !keepScalar && isScalar$1(this.contents)
+            return !keepScalar && isScalar(this.contents)
                 ? this.contents.value
                 : this.contents;
-        return isCollection$1(this.contents)
+        return isCollection(this.contents)
             ? this.contents.getIn(path, keepScalar)
             : undefined;
     }
@@ -109084,7 +110280,7 @@ class Document {
      * Checks if the document includes a value with the key `key`.
      */
     has(key) {
-        return isCollection$1(this.contents) ? this.contents.has(key) : false;
+        return isCollection(this.contents) ? this.contents.has(key) : false;
     }
     /**
      * Checks if the document includes a value at `path`.
@@ -109092,7 +110288,7 @@ class Document {
     hasIn(path) {
         if (isEmptyPath(path))
             return this.contents !== undefined;
-        return isCollection$1(this.contents) ? this.contents.hasIn(path) : false;
+        return isCollection(this.contents) ? this.contents.hasIn(path) : false;
     }
     /**
      * Sets a value in this document. For `!!set`, `value` needs to be a
@@ -109209,7 +110405,7 @@ class Document {
     }
 }
 function assertCollection(contents) {
-    if (isCollection$1(contents))
+    if (isCollection(contents))
         return true;
     throw new Error('Expected a YAML collection as document contents');
 }
@@ -109466,7 +110662,7 @@ function mapIncludes(ctx, items, search) {
         return false;
     const isEqual = typeof uniqueKeys === 'function'
         ? uniqueKeys
-        : (a, b) => a === b || (isScalar$1(a) && isScalar$1(b) && a.value === b.value);
+        : (a, b) => a === b || (isScalar(a) && isScalar(b) && a.value === b.value);
     return items.some(pair => isEqual(pair.key, search));
 }
 
@@ -110370,7 +111566,7 @@ function composeScalar(ctx, token, tagToken, onError) {
     let scalar;
     try {
         const res = tag.resolve(value, msg => onError(tagToken ?? token, 'TAG_RESOLVE_FAILED', msg), ctx.options);
-        scalar = isScalar$1(res) ? res : new Scalar(res);
+        scalar = isScalar(res) ? res : new Scalar(res);
     }
     catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
@@ -110502,7 +111698,7 @@ function composeNode(ctx, token, props, onError) {
         onError(anchor, 'BAD_ALIAS', 'Anchor cannot be an empty string');
     if (atKey &&
         ctx.options.stringKeys &&
-        (!isScalar$1(node) ||
+        (!isScalar(node) ||
             typeof node.value !== 'string' ||
             (node.tag && node.tag !== 'tag:yaml.org,2002:str'))) {
         const msg = 'With stringKeys, all keys must be strings';
@@ -110669,7 +111865,7 @@ class Composer {
             else if (afterEmptyLine || doc.directives.docStart || !dc) {
                 doc.commentBefore = comment;
             }
-            else if (isCollection$1(dc) && !dc.flow && dc.items.length > 0) {
+            else if (isCollection(dc) && !dc.flow && dc.items.length > 0) {
                 let it = dc.items[0];
                 if (isPair(it))
                     it = it.key;
@@ -110804,370 +112000,6 @@ class Composer {
     }
 }
 
-function resolveAsScalar(token, strict = true, onError) {
-    if (token) {
-        const _onError = (pos, code, message) => {
-            const offset = typeof pos === 'number' ? pos : Array.isArray(pos) ? pos[0] : pos.offset;
-            if (onError)
-                onError(offset, code, message);
-            else
-                throw new YAMLParseError([offset, offset + 1], code, message);
-        };
-        switch (token.type) {
-            case 'scalar':
-            case 'single-quoted-scalar':
-            case 'double-quoted-scalar':
-                return resolveFlowScalar(token, strict, _onError);
-            case 'block-scalar':
-                return resolveBlockScalar({ options: { strict } }, token, _onError);
-        }
-    }
-    return null;
-}
-/**
- * Create a new scalar token with `value`
- *
- * Values that represent an actual string but may be parsed as a different type should use a `type` other than `'PLAIN'`,
- * as this function does not support any schema operations and won't check for such conflicts.
- *
- * @param value The string representation of the value, which will have its content properly indented.
- * @param context.end Comments and whitespace after the end of the value, or after the block scalar header. If undefined, a newline will be added.
- * @param context.implicitKey Being within an implicit key may affect the resolved type of the token's value.
- * @param context.indent The indent level of the token.
- * @param context.inFlow Is this scalar within a flow collection? This may affect the resolved type of the token's value.
- * @param context.offset The offset position of the token.
- * @param context.type The preferred type of the scalar token. If undefined, the previous type of the `token` will be used, defaulting to `'PLAIN'`.
- */
-function createScalarToken(value, context) {
-    const { implicitKey = false, indent, inFlow = false, offset = -1, type = 'PLAIN' } = context;
-    const source = stringifyString({ type, value }, {
-        implicitKey,
-        indent: indent > 0 ? ' '.repeat(indent) : '',
-        inFlow,
-        options: { blockQuote: true, lineWidth: -1 }
-    });
-    const end = context.end ?? [
-        { type: 'newline', offset: -1, indent, source: '\n' }
-    ];
-    switch (source[0]) {
-        case '|':
-        case '>': {
-            const he = source.indexOf('\n');
-            const head = source.substring(0, he);
-            const body = source.substring(he + 1) + '\n';
-            const props = [
-                { type: 'block-scalar-header', offset, indent, source: head }
-            ];
-            if (!addEndtoBlockProps(props, end))
-                props.push({ type: 'newline', offset: -1, indent, source: '\n' });
-            return { type: 'block-scalar', offset, indent, props, source: body };
-        }
-        case '"':
-            return { type: 'double-quoted-scalar', offset, indent, source, end };
-        case "'":
-            return { type: 'single-quoted-scalar', offset, indent, source, end };
-        default:
-            return { type: 'scalar', offset, indent, source, end };
-    }
-}
-/**
- * Set the value of `token` to the given string `value`, overwriting any previous contents and type that it may have.
- *
- * Best efforts are made to retain any comments previously associated with the `token`,
- * though all contents within a collection's `items` will be overwritten.
- *
- * Values that represent an actual string but may be parsed as a different type should use a `type` other than `'PLAIN'`,
- * as this function does not support any schema operations and won't check for such conflicts.
- *
- * @param token Any token. If it does not include an `indent` value, the value will be stringified as if it were an implicit key.
- * @param value The string representation of the value, which will have its content properly indented.
- * @param context.afterKey In most cases, values after a key should have an additional level of indentation.
- * @param context.implicitKey Being within an implicit key may affect the resolved type of the token's value.
- * @param context.inFlow Being within a flow collection may affect the resolved type of the token's value.
- * @param context.type The preferred type of the scalar token. If undefined, the previous type of the `token` will be used, defaulting to `'PLAIN'`.
- */
-function setScalarValue(token, value, context = {}) {
-    let { afterKey = false, implicitKey = false, inFlow = false, type } = context;
-    let indent = 'indent' in token ? token.indent : null;
-    if (afterKey && typeof indent === 'number')
-        indent += 2;
-    if (!type)
-        switch (token.type) {
-            case 'single-quoted-scalar':
-                type = 'QUOTE_SINGLE';
-                break;
-            case 'double-quoted-scalar':
-                type = 'QUOTE_DOUBLE';
-                break;
-            case 'block-scalar': {
-                const header = token.props[0];
-                if (header.type !== 'block-scalar-header')
-                    throw new Error('Invalid block scalar header');
-                type = header.source[0] === '>' ? 'BLOCK_FOLDED' : 'BLOCK_LITERAL';
-                break;
-            }
-            default:
-                type = 'PLAIN';
-        }
-    const source = stringifyString({ type, value }, {
-        implicitKey: implicitKey || indent === null,
-        indent: indent !== null && indent > 0 ? ' '.repeat(indent) : '',
-        inFlow,
-        options: { blockQuote: true, lineWidth: -1 }
-    });
-    switch (source[0]) {
-        case '|':
-        case '>':
-            setBlockScalarValue(token, source);
-            break;
-        case '"':
-            setFlowScalarValue(token, source, 'double-quoted-scalar');
-            break;
-        case "'":
-            setFlowScalarValue(token, source, 'single-quoted-scalar');
-            break;
-        default:
-            setFlowScalarValue(token, source, 'scalar');
-    }
-}
-function setBlockScalarValue(token, source) {
-    const he = source.indexOf('\n');
-    const head = source.substring(0, he);
-    const body = source.substring(he + 1) + '\n';
-    if (token.type === 'block-scalar') {
-        const header = token.props[0];
-        if (header.type !== 'block-scalar-header')
-            throw new Error('Invalid block scalar header');
-        header.source = head;
-        token.source = body;
-    }
-    else {
-        const { offset } = token;
-        const indent = 'indent' in token ? token.indent : -1;
-        const props = [
-            { type: 'block-scalar-header', offset, indent, source: head }
-        ];
-        if (!addEndtoBlockProps(props, 'end' in token ? token.end : undefined))
-            props.push({ type: 'newline', offset: -1, indent, source: '\n' });
-        for (const key of Object.keys(token))
-            if (key !== 'type' && key !== 'offset')
-                delete token[key];
-        Object.assign(token, { type: 'block-scalar', indent, props, source: body });
-    }
-}
-/** @returns `true` if last token is a newline */
-function addEndtoBlockProps(props, end) {
-    if (end)
-        for (const st of end)
-            switch (st.type) {
-                case 'space':
-                case 'comment':
-                    props.push(st);
-                    break;
-                case 'newline':
-                    props.push(st);
-                    return true;
-            }
-    return false;
-}
-function setFlowScalarValue(token, source, type) {
-    switch (token.type) {
-        case 'scalar':
-        case 'double-quoted-scalar':
-        case 'single-quoted-scalar':
-            token.type = type;
-            token.source = source;
-            break;
-        case 'block-scalar': {
-            const end = token.props.slice(1);
-            let oa = source.length;
-            if (token.props[0].type === 'block-scalar-header')
-                oa -= token.props[0].source.length;
-            for (const tok of end)
-                tok.offset += oa;
-            delete token.props;
-            Object.assign(token, { type, source, end });
-            break;
-        }
-        case 'block-map':
-        case 'block-seq': {
-            const offset = token.offset + source.length;
-            const nl = { type: 'newline', offset, indent: token.indent, source: '\n' };
-            delete token.items;
-            Object.assign(token, { type, source, end: [nl] });
-            break;
-        }
-        default: {
-            const indent = 'indent' in token ? token.indent : -1;
-            const end = 'end' in token && Array.isArray(token.end)
-                ? token.end.filter(st => st.type === 'space' ||
-                    st.type === 'comment' ||
-                    st.type === 'newline')
-                : [];
-            for (const key of Object.keys(token))
-                if (key !== 'type' && key !== 'offset')
-                    delete token[key];
-            Object.assign(token, { type, indent, source, end });
-        }
-    }
-}
-
-/**
- * Stringify a CST document, token, or collection item
- *
- * Fair warning: This applies no validation whatsoever, and
- * simply concatenates the sources in their logical order.
- */
-const stringify$1 = (cst) => 'type' in cst ? stringifyToken(cst) : stringifyItem(cst);
-function stringifyToken(token) {
-    switch (token.type) {
-        case 'block-scalar': {
-            let res = '';
-            for (const tok of token.props)
-                res += stringifyToken(tok);
-            return res + token.source;
-        }
-        case 'block-map':
-        case 'block-seq': {
-            let res = '';
-            for (const item of token.items)
-                res += stringifyItem(item);
-            return res;
-        }
-        case 'flow-collection': {
-            let res = token.start.source;
-            for (const item of token.items)
-                res += stringifyItem(item);
-            for (const st of token.end)
-                res += st.source;
-            return res;
-        }
-        case 'document': {
-            let res = stringifyItem(token);
-            if (token.end)
-                for (const st of token.end)
-                    res += st.source;
-            return res;
-        }
-        default: {
-            let res = token.source;
-            if ('end' in token && token.end)
-                for (const st of token.end)
-                    res += st.source;
-            return res;
-        }
-    }
-}
-function stringifyItem({ start, key, sep, value }) {
-    let res = '';
-    for (const st of start)
-        res += st.source;
-    if (key)
-        res += stringifyToken(key);
-    if (sep)
-        for (const st of sep)
-            res += st.source;
-    if (value)
-        res += stringifyToken(value);
-    return res;
-}
-
-const BREAK = Symbol('break visit');
-const SKIP = Symbol('skip children');
-const REMOVE = Symbol('remove item');
-/**
- * Apply a visitor to a CST document or item.
- *
- * Walks through the tree (depth-first) starting from the root, calling a
- * `visitor` function with two arguments when entering each item:
- *   - `item`: The current item, which included the following members:
- *     - `start: SourceToken[]` – Source tokens before the key or value,
- *       possibly including its anchor or tag.
- *     - `key?: Token | null` – Set for pair values. May then be `null`, if
- *       the key before the `:` separator is empty.
- *     - `sep?: SourceToken[]` – Source tokens between the key and the value,
- *       which should include the `:` map value indicator if `value` is set.
- *     - `value?: Token` – The value of a sequence item, or of a map pair.
- *   - `path`: The steps from the root to the current node, as an array of
- *     `['key' | 'value', number]` tuples.
- *
- * The return value of the visitor may be used to control the traversal:
- *   - `undefined` (default): Do nothing and continue
- *   - `visit.SKIP`: Do not visit the children of this token, continue with
- *      next sibling
- *   - `visit.BREAK`: Terminate traversal completely
- *   - `visit.REMOVE`: Remove the current item, then continue with the next one
- *   - `number`: Set the index of the next step. This is useful especially if
- *     the index of the current token has changed.
- *   - `function`: Define the next visitor for this item. After the original
- *     visitor is called on item entry, next visitors are called after handling
- *     a non-empty `key` and when exiting the item.
- */
-function visit(cst, visitor) {
-    if ('type' in cst && cst.type === 'document')
-        cst = { start: cst.start, value: cst.value };
-    _visit(Object.freeze([]), cst, visitor);
-}
-// Without the `as symbol` casts, TS declares these in the `visit`
-// namespace using `var`, but then complains about that because
-// `unique symbol` must be `const`.
-/** Terminate visit traversal completely */
-visit.BREAK = BREAK;
-/** Do not visit the children of the current item */
-visit.SKIP = SKIP;
-/** Remove the current item */
-visit.REMOVE = REMOVE;
-/** Find the item at `path` from `cst` as the root */
-visit.itemAtPath = (cst, path) => {
-    let item = cst;
-    for (const [field, index] of path) {
-        const tok = item?.[field];
-        if (tok && 'items' in tok) {
-            item = tok.items[index];
-        }
-        else
-            return undefined;
-    }
-    return item;
-};
-/**
- * Get the immediate parent collection of the item at `path` from `cst` as the root.
- *
- * Throws an error if the collection is not found, which should never happen if the item itself exists.
- */
-visit.parentCollection = (cst, path) => {
-    const parent = visit.itemAtPath(cst, path.slice(0, -1));
-    const field = path[path.length - 1][0];
-    const coll = parent?.[field];
-    if (coll && 'items' in coll)
-        return coll;
-    throw new Error('Parent collection not found');
-};
-function _visit(path, item, visitor) {
-    let ctrl = visitor(item, path);
-    if (typeof ctrl === 'symbol')
-        return ctrl;
-    for (const field of ['key', 'value']) {
-        const token = item[field];
-        if (token && 'items' in token) {
-            for (let i = 0; i < token.items.length; ++i) {
-                const ci = _visit(Object.freeze(path.concat([[field, i]])), token.items[i], visitor);
-                if (typeof ci === 'number')
-                    i = ci - 1;
-                else if (ci === BREAK)
-                    return BREAK;
-                else if (ci === REMOVE) {
-                    token.items.splice(i, 1);
-                    i -= 1;
-                }
-            }
-            if (typeof ctrl === 'function' && field === 'key')
-                ctrl = ctrl(item, path);
-        }
-    }
-    return typeof ctrl === 'function' ? ctrl(item, path) : ctrl;
-}
-
 /** The byte order mark */
 const BOM = '\u{FEFF}';
 /** Start of doc-mode */
@@ -111176,30 +112008,6 @@ const DOCUMENT = '\x02'; // C0: Start of Text
 const FLOW_END = '\x18'; // C0: Cancel
 /** Next token is a scalar value */
 const SCALAR = '\x1f'; // C0: Unit Separator
-/** @returns `true` if `token` is a flow or block collection */
-const isCollection = (token) => !!token && 'items' in token;
-/** @returns `true` if `token` is a flow or block scalar; not an alias */
-const isScalar = (token) => !!token &&
-    (token.type === 'scalar' ||
-        token.type === 'single-quoted-scalar' ||
-        token.type === 'double-quoted-scalar' ||
-        token.type === 'block-scalar');
-/* istanbul ignore next */
-/** Get a printable representation of a lexer token */
-function prettyToken(token) {
-    switch (token) {
-        case BOM:
-            return '<BOM>';
-        case DOCUMENT:
-            return '<DOC>';
-        case FLOW_END:
-            return '<FLOW_END>';
-        case SCALAR:
-            return '<SCALAR>';
-        default:
-            return JSON.stringify(token);
-    }
-}
 /** Identify the type of a lexer token. May return `null` for unknown tokens. */
 function tokenType(source) {
     switch (source) {
@@ -111260,23 +112068,6 @@ function tokenType(source) {
     }
     return null;
 }
-
-var cst = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    BOM: BOM,
-    DOCUMENT: DOCUMENT,
-    FLOW_END: FLOW_END,
-    SCALAR: SCALAR,
-    createScalarToken: createScalarToken,
-    isCollection: isCollection,
-    isScalar: isScalar,
-    prettyToken: prettyToken,
-    resolveAsScalar: resolveAsScalar,
-    setScalarValue: setScalarValue,
-    stringify: stringify$1,
-    tokenType: tokenType,
-    visit: visit
-});
 
 /*
 START -> stream
@@ -113010,29 +113801,6 @@ function parseOptions(options) {
     const lineCounter = options.lineCounter || (prettyErrors && new LineCounter()) || null;
     return { lineCounter, prettyErrors };
 }
-/**
- * Parse the input as a stream of YAML documents.
- *
- * Documents should be separated from each other by `...` or `---` marker lines.
- *
- * @returns If an empty `docs` array is returned, it will be of type
- *   EmptyStream and contain additional stream information. In
- *   TypeScript, you should use `'empty' in docs` as a type guard for it.
- */
-function parseAllDocuments(source, options = {}) {
-    const { lineCounter, prettyErrors } = parseOptions(options);
-    const parser = new Parser(lineCounter?.addNewLine);
-    const composer = new Composer(options);
-    const docs = Array.from(composer.compose(parser.parse(source)));
-    if (prettyErrors && lineCounter)
-        for (const doc of docs) {
-            doc.errors.forEach(prettifyError(source, lineCounter));
-            doc.warnings.forEach(prettifyError(source, lineCounter));
-        }
-    if (docs.length > 0)
-        return docs;
-    return Object.assign([], { empty: true }, composer.streamInfo());
-}
 /** Parse an input string into a single YAML.Document */
 function parseDocument(source, options = {}) {
     const { lineCounter, prettyErrors } = parseOptions(options);
@@ -113056,12 +113824,6 @@ function parseDocument(source, options = {}) {
 }
 function parse$2(src, reviver, options) {
     let _reviver = undefined;
-    if (typeof reviver === 'function') {
-        _reviver = reviver;
-    }
-    else if (options === undefined && reviver && typeof reviver === 'object') {
-        options = reviver;
-    }
     const doc = parseDocument(src, options);
     if (!doc)
         return null;
@@ -113074,62 +113836,6 @@ function parse$2(src, reviver, options) {
     }
     return doc.toJS(Object.assign({ reviver: _reviver }, options));
 }
-function stringify(value, replacer, options) {
-    let _replacer = null;
-    if (typeof replacer === 'function' || Array.isArray(replacer)) {
-        _replacer = replacer;
-    }
-    else if (options === undefined && replacer) {
-        options = replacer;
-    }
-    if (typeof options === 'string')
-        options = options.length;
-    if (typeof options === 'number') {
-        const indent = Math.round(options);
-        options = indent < 1 ? undefined : indent > 8 ? { indent: 8 } : { indent };
-    }
-    if (value === undefined) {
-        const { keepUndefined } = options ?? replacer ?? {};
-        if (!keepUndefined)
-            return undefined;
-    }
-    if (isDocument(value) && !_replacer)
-        return value.toString(options);
-    return new Document(value, _replacer, options).toString(options);
-}
-
-var YAML = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    Alias: Alias,
-    CST: cst,
-    Composer: Composer,
-    Document: Document,
-    Lexer: Lexer,
-    LineCounter: LineCounter,
-    Pair: Pair,
-    Parser: Parser,
-    Scalar: Scalar,
-    Schema: Schema,
-    YAMLError: YAMLError,
-    YAMLMap: YAMLMap,
-    YAMLParseError: YAMLParseError,
-    YAMLSeq: YAMLSeq,
-    YAMLWarning: YAMLWarning,
-    isAlias: isAlias,
-    isCollection: isCollection$1,
-    isDocument: isDocument,
-    isMap: isMap,
-    isNode: isNode,
-    isPair: isPair,
-    isScalar: isScalar$1,
-    isSeq: isSeq,
-    parse: parse$2,
-    parseAllDocuments: parseAllDocuments,
-    parseDocument: parseDocument,
-    stringify: stringify,
-    visit: visit$1,
-    visitAsync: visitAsync
-});
 
 class Context {
     /**
@@ -114435,7 +115141,9 @@ function expand(template, context) {
         }
         expression.split(/,/g).forEach(function(variable) {
           var tmp = /([^:\*]*)(?::(\d+)|(\*))?/.exec(variable);
-          values.push(getValues(context, operator, tmp[1], tmp[2] || tmp[3]));
+          values.push(
+            ...getValues(context, operator, tmp[1], tmp[2] || tmp[3])
+          );
         });
         if (operator && operator !== "+") {
           var separator = ",";
@@ -114550,6 +115258,44 @@ var endpoint = withDefaults$2(null, DEFAULTS);
  * Copyright(c) 2015 Douglas Christopher Wilson
  * MIT Licensed
  */
+const SP = 32; // " "
+const HTAB = 9; // "\t"
+const SEMI = 59; // ";"
+const EQ = 61; // "="
+const DQUOTE = 34; // '"'
+const BSLASH = 92; // "\\"
+const COMMA = 44; // ","
+const LOWER_CASE = 1;
+const OWS = 2;
+const SEMI_FLAG = 4;
+const COMMA_FLAG = 8;
+const TOKEN_FLAG = 16;
+const NON_ASCII = 0xff00;
+const CASE_FLAGS = LOWER_CASE | NON_ASCII;
+/**
+ * Character flags used to normalize HTTP field values while scanning.
+ * Out-of-range reads intentionally coerce to zero in bitwise expressions.
+ */
+const CHAR_MAP = new Uint8Array(0x100);
+CHAR_MAP[HTAB] |= OWS;
+CHAR_MAP[SP] |= OWS;
+CHAR_MAP[SEMI] |= SEMI_FLAG;
+CHAR_MAP[COMMA] |= COMMA_FLAG;
+for (let code = 0x80 /* non-ASCII */; code <= 0xff; code++) {
+    CHAR_MAP[code] |= LOWER_CASE;
+}
+for (const char of "!#$%&'*+-.^_`|~") {
+    CHAR_MAP[char.charCodeAt(0)] |= TOKEN_FLAG;
+}
+for (let code = 0x30 /* 0 */; code <= 0x39 /* 9 */; code++) {
+    CHAR_MAP[code] |= TOKEN_FLAG;
+}
+for (let code = 0x41 /* A */; code <= 0x5a /* Z */; code++) {
+    CHAR_MAP[code] |= LOWER_CASE | TOKEN_FLAG;
+}
+for (let code = 0x61 /* a */; code <= 0x7a /* z */; code++) {
+    CHAR_MAP[code] |= TOKEN_FLAG;
+}
 /**
  * Null object perf optimization. Faster than `Object.create(null)` and `{ __proto__: null }`.
  */
@@ -114562,112 +115308,158 @@ const NullObject = /* @__PURE__ */ (() => {
  * Parse a `Content-Type` header.
  */
 function parse(header, options) {
-    const stopChar = 65_536; // Sentinel for "no stop char".
+    const stopFlags = SEMI_FLAG | (0);
     const len = header.length;
-    let index = skipOWS(header, 0, len);
-    const valueStart = index;
-    index = skipValue(header, index, len, stopChar);
-    const valueEnd = trailingOWS(header, valueStart, index);
-    const type = header.slice(valueStart, valueEnd).toLowerCase();
-    return parseParameters(header, type, index, len, stopChar);
+    let valueStart = 0;
+    while ((CHAR_MAP[header.charCodeAt(valueStart)] & OWS) !== 0) {
+        valueStart++;
+    }
+    let index = valueStart;
+    let typeFlags = 0;
+    let whitespace = -1;
+    let stop = 0;
+    while (index < len) {
+        const code = header.charCodeAt(index);
+        const flags = CHAR_MAP[code];
+        if ((flags & stopFlags) !== 0) {
+            stop |= flags & COMMA_FLAG;
+            break;
+        }
+        if ((flags & OWS) !== 0) {
+            if (whitespace === -1)
+                whitespace = index;
+        }
+        else {
+            whitespace = -1;
+        }
+        typeFlags |= (code & NON_ASCII) | flags;
+        index++;
+    }
+    const valueEnd = whitespace === -1 ? index : whitespace;
+    const value = header.slice(valueStart, valueEnd);
+    const type = (typeFlags & CASE_FLAGS) === 0 ? value : value.toLowerCase();
+    if (index === len || stop !== 0) {
+        return { type, index, parameters: new NullObject() };
+    }
+    return parseParameters(header, type, index, len, stopFlags);
 }
-const SP = 32; // " "
-const HTAB = 9; // "\t"
-const SEMI = 59; // ";"
-const EQ = 61; // "="
-const DQUOTE = 34; // '"'
-const BSLASH = 92; // "\\"
 /**
  * Parses the parameters of a `Content-Type` header starting at the given index.
  */
-function parseParameters(header, type, index, len, stopChar) {
+function parseParameters(header, type, index, len, stopFlags) {
     const parameters = new NullObject();
     parameter: while (index < len) {
-        if (header.charCodeAt(index) === stopChar)
-            break;
-        index = skipOWS(header, index + 1 /* Skip over ; */, len);
+        index++; // Skip over ;
+        while ((CHAR_MAP[header.charCodeAt(index)] & OWS) !== 0) {
+            index++;
+        }
         const keyStart = index;
+        let keyFlags = 0;
+        let keyWhitespace = -1;
         while (index < len) {
             const code = header.charCodeAt(index);
-            if (code === stopChar)
-                break parameter;
-            if (code === SEMI)
+            const flags = CHAR_MAP[code];
+            if ((flags & stopFlags) !== 0) {
+                if ((flags & COMMA_FLAG) !== 0)
+                    break parameter;
                 continue parameter;
+            }
             if (code === EQ) {
-                const keyEnd = trailingOWS(header, keyStart, index);
-                const key = header.slice(keyStart, keyEnd).toLowerCase();
-                index = skipOWS(header, index + 1, len);
-                if (index < len && header.charCodeAt(index) === DQUOTE) {
+                const keyEnd = keyWhitespace === -1 ? index : keyWhitespace;
+                const value = header.slice(keyStart, keyEnd);
+                const key = (keyFlags & CASE_FLAGS) === 0 ? value : value.toLowerCase();
+                index++;
+                while ((CHAR_MAP[header.charCodeAt(index)] & OWS) !== 0) {
                     index++;
-                    let value = "";
+                }
+                if (index < len && header.charCodeAt(index) === DQUOTE) {
+                    const quotedStart = ++index;
+                    let escaped = false;
                     while (index < len) {
-                        const code = header.charCodeAt(index++);
+                        const code = header.charCodeAt(index);
                         if (code === DQUOTE) {
-                            index = skipValue(header, index, len, stopChar);
-                            if (parameters[key] === undefined)
-                                parameters[key] = value;
-                            break;
+                            if (parameters[key] === undefined) {
+                                parameters[key] = escaped
+                                    ? unescapeQuotedPairs(header, quotedStart, index)
+                                    : header.slice(quotedStart, index);
+                            }
+                            index++;
+                            let stop = 0;
+                            // Discard characters between quote and delimiter.
+                            while (index < len) {
+                                const code = header.charCodeAt(index);
+                                const flags = CHAR_MAP[code];
+                                if ((flags & stopFlags) !== 0) {
+                                    stop = flags & COMMA_FLAG;
+                                    break;
+                                }
+                                index++;
+                            }
+                            if (stop !== 0)
+                                break parameter;
+                            continue parameter;
                         }
-                        if (code === BSLASH && index < len) {
-                            value += header[index++];
+                        if (code === BSLASH && index + 1 < len) {
+                            escaped = true;
+                            index += 2;
                             continue;
                         }
-                        value += String.fromCharCode(code);
+                        index++;
                     }
                     continue parameter;
                 }
                 const valueStart = index;
-                index = skipValue(header, index, len, stopChar);
+                let stop = 0;
+                let valueWhitespace = -1;
+                while (index < len) {
+                    const code = header.charCodeAt(index);
+                    const flags = CHAR_MAP[code];
+                    if ((flags & stopFlags) !== 0) {
+                        stop = flags & COMMA_FLAG;
+                        break;
+                    }
+                    if ((flags & OWS) !== 0) {
+                        if (valueWhitespace === -1)
+                            valueWhitespace = index;
+                    }
+                    else {
+                        valueWhitespace = -1;
+                    }
+                    index++;
+                }
                 if (parameters[key] === undefined) {
-                    const valueEnd = trailingOWS(header, valueStart, index);
+                    const valueEnd = valueWhitespace === -1 ? index : valueWhitespace;
                     parameters[key] = header.slice(valueStart, valueEnd);
                 }
+                if (stop !== 0)
+                    break parameter;
                 continue parameter;
             }
+            if ((flags & OWS) !== 0) {
+                if (keyWhitespace === -1)
+                    keyWhitespace = index;
+            }
+            else {
+                keyWhitespace = -1;
+            }
+            keyFlags |= (code & NON_ASCII) | flags;
             index++;
         }
     }
     return { type, index, parameters };
 }
 /**
- * Skip over characters until a semicolon or other exit character.
+ * Remove backslashes from quoted pairs in a known-terminated quoted string body.
  */
-function skipValue(str, index, len, stopChar) {
-    while (index < len) {
-        const code = str.charCodeAt(index);
-        if (code === SEMI || code === stopChar)
-            break;
-        index++;
+function unescapeQuotedPairs(str, start, end) {
+    let result = "";
+    for (let index = start; index < end; index++) {
+        if (str.charCodeAt(index) === BSLASH) {
+            result += str.slice(start, index);
+            start = ++index;
+        }
     }
-    return index;
-}
-/**
- * Skip optional whitespace (OWS) in an HTTP header value.
- *
- * OWS is defined in RFC 9110 sec 5.6.3 as SP (" ") or HTAB ("\t").
- */
-function skipOWS(header, index, len) {
-    while (index < len) {
-        const char = header.charCodeAt(index);
-        if (char !== SP && char !== HTAB)
-            break;
-        index++;
-    }
-    return index;
-}
-/**
- * Trim optional whitespace (OWS) from the end of a substring.
- *
- * OWS is defined in RFC 9110 sec 5.6.3 as SP (" ") or HTAB ("\t").
- */
-function trailingOWS(header, start, end) {
-    while (end > start) {
-        const char = header.charCodeAt(end - 1);
-        if (char !== SP && char !== HTAB)
-            break;
-        end--;
-    }
-    return end;
+    return result + str.slice(start, end);
 }
 
 const intRegex = /^-?\d+$/;
@@ -114700,10 +115492,39 @@ const isUnstringifiable = (val) =>
  * @returns {boolean} True if the value is a RawJSON instance.
  */
 const isRawJSON = (val) =>
-  val !== null &&
-  typeof val === "object" &&
-  val.constructor &&
-  val.constructor.name === "RawJSON";
+  typeof JSON.isRawJSON === "function" && JSON.isRawJSON(val);
+
+/**
+ * Decodes custom-format BigInt strings and unescapes noise strings.
+ *
+ * @param {any} value Candidate value to decode.
+ * @returns {any} Converted BigInt, unescaped noise string, or original value.
+ */
+const decodeMarkedString = (value) => {
+  if (typeof value !== "string") return value;
+
+  if (customFormat.test(value)) return BigInt(value.slice(0, -1));
+
+  if (noiseValue.test(value)) return value.slice(0, -1);
+
+  return value;
+};
+
+/**
+ * Invokes a user reviver function if provided, preserving receiver and arguments.
+ *
+ * @param {Reviver | undefined} reviver Custom reviver callback.
+ * @param {any} thisArg Receiver value (`this`) for the callback.
+ * @param {string | number | undefined} key Current property key or array index.
+ * @param {any} value Current value.
+ * @param {{ source: string }} [context] Native JSON.parse reviver context when available.
+ * @returns {any} Transformed value or original value when reviver is absent.
+ */
+const applyUserReviver = (reviver, thisArg, key, value, context) => {
+  if (typeof reviver !== "function") return value;
+
+  return reviver.call(thisArg, key, value, context);
+};
 
 /**
  * Iteratively converts a JS value to a JSON string.
@@ -114720,10 +115541,11 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
   const propertyList = Array.isArray(replacer)
     ? new Set(replacer.map(String))
     : null;
+  const supportsRawJSON = "rawJSON" in JSON;
 
   /**
-   * Prepares a value for stringification by resolving toJSON, handling BigInts,
-   * applying custom replacers, and unwrapping primitive objects.
+   * Prepares a value for stringification by resolving toJSON, applying custom replacers,
+   * handling BigInts/noise strings, and unwrapping primitive objects.
    *
    * @param {object|Array} parent The parent object or array holding the value.
    * @param {string} key The key associated with the value.
@@ -114738,20 +115560,6 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
       val = val.toJSON(key);
     }
 
-    const isNoise = typeof val === "string" && noiseValue.test(val);
-
-    if (isNoise) return val + "n";
-
-    const isBigInt = typeof val === "bigint";
-
-    if (isBigInt) {
-      const supportsRawJSON = "rawJSON" in JSON;
-
-      if (supportsRawJSON) return JSON.rawJSON(val.toString());
-
-      return val.toString() + "n";
-    }
-
     const isPostReplacerObject = val !== null && typeof val === "object";
 
     if (isPostReplacerObject) {
@@ -114763,6 +115571,16 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
       if (isPrimitiveWrapper) {
         val = val.valueOf();
       }
+    }
+
+    if (!supportsRawJSON && typeof val === "string" && noiseValue.test(val)) {
+      return val + "n";
+    }
+
+    if (typeof val === "bigint") {
+      if (supportsRawJSON) return JSON.rawJSON(val.toString());
+
+      return val.toString() + "n";
     }
 
     return val;
@@ -114922,6 +115740,44 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
 };
 
 /**
+ * Builds a native JSON.stringify replacer callback that filters object keys by allowlist,
+ * invokes custom replacers on original values, marks noise strings, and maps BigInts.
+ *
+ * @param {Replacer | Array<string | number> | null | undefined} replacer User replacer function or property allowlist.
+ * @param {(val: bigint) => any} mapBigInt Mapper converting BigInt values to JSON.rawJSON or suffixed strings.
+ * @param {boolean} markNoise Whether to append an extra `"n"` to noise strings for fallback unescaping.
+ * @returns {(this: any, key: string, val: any) => any} Replacer callback for native JSON.stringify.
+ */
+const createStringifyReplacer = (replacer, mapBigInt, markNoise) => {
+  const propertyList = Array.isArray(replacer)
+    ? new Set(replacer.map(String))
+    : null;
+
+  return function (key, val) {
+    const isTopLevel = key === "";
+    const isPlainHolderObject =
+      typeof this === "object" && this !== null && !Array.isArray(this);
+    const isFilteredKey =
+      !isTopLevel &&
+      propertyList !== null &&
+      isPlainHolderObject &&
+      !propertyList.has(String(key));
+
+    if (isFilteredKey) return undefined;
+
+    if (markNoise && typeof val === "string" && noiseValue.test(val)) {
+      return val + "n";
+    }
+
+    if (typeof val === "bigint") {
+      return mapBigInt(val);
+    }
+
+    return val;
+  };
+};
+
+/**
  * Converts a JavaScript value to a JSON string.
  *
  * Supports serialization of BigInt values using two strategies:
@@ -114945,46 +115801,23 @@ const JSONStringify = (value, replacer, space) => {
     if (supportsRawJSON) {
       return originalStringify(
         value,
-        (key, val) => {
-          if (typeof val === "bigint") return JSON.rawJSON(val.toString());
-
-          const hasFunctionReplacer = typeof replacer === "function";
-
-          if (hasFunctionReplacer) ;
-
-          const isKeyInArrayReplacer =
-            Array.isArray(replacer) && replacer.includes(key);
-
-          if (isKeyInArrayReplacer) return val;
-
-          return val;
-        },
+        createStringifyReplacer(
+          replacer,
+          (val) => JSON.rawJSON(val.toString()),
+          false,
+        ),
         space,
       );
     }
 
-    if (!value) return originalStringify(value, replacer, space);
+    // `0n` is falsy but must go through the BigInt path
+    if (!value && typeof value !== "bigint") {
+      return originalStringify(value, replacer, space);
+    }
 
     const convertedToCustomJSON = originalStringify(
       value,
-      (key, val) => {
-        const isNoise = typeof val === "string" && noiseValue.test(val);
-
-        if (isNoise) return val.toString() + "n"; // Mark noise values with additional "n" to offset the deletion of one "n" during the processing
-
-        if (typeof val === "bigint") return val.toString() + "n";
-
-        const hasFunctionReplacer = typeof replacer === "function";
-
-        if (hasFunctionReplacer) ;
-
-        const isKeyInArrayReplacer =
-          Array.isArray(replacer) && replacer.includes(key);
-
-        if (isKeyInArrayReplacer) return val;
-
-        return val;
-      },
+      createStringifyReplacer(replacer, (val) => val.toString() + "n", true),
       space,
     );
 
@@ -114993,9 +115826,7 @@ const JSONStringify = (value, replacer, space) => {
       "$1$2$3",
     ); // Delete one "n" off the end of every BigInt value
 
-    const denoisedJSON = processedJSON.replace(noiseStringify, "$1$2$3"); // Remove one "n" off the end of every noisy string
-
-    return denoisedJSON;
+    return processedJSON.replace(noiseStringify, "$1$2$3"); // Remove one "n" off the end of every noisy string
   } catch (error) {
     if (error instanceof RangeError) {
       const convertedJSON = stringifyIteratively(value, replacer);
@@ -115057,16 +115888,15 @@ const isContextSourceSupported = () => {
  * @param {Reviver} [userReviver] User's custom reviver function.
  * @returns {any} The transformed value.
  */
-const convertMarkedBigIntsReviver = (key, value, context, userReviver) => {
-  const isCustomFormatBigInt =
-    typeof value === "string" && customFormat.test(value);
+const convertMarkedBigIntsReviver = function (
+  key,
+  value,
+  context,
+  userReviver,
+) {
+  value = decodeMarkedString(value);
 
-  if (isCustomFormatBigInt) return BigInt(value.slice(0, -1));
-
-  const isNoiseValue = typeof value === "string" && noiseValue.test(value);
-  if (isNoiseValue) return value.slice(0, -1);
-
-  return value;
+  return applyUserReviver(userReviver, this, key, value, context);
 };
 
 /**
@@ -115081,17 +115911,19 @@ const convertMarkedBigIntsReviver = (key, value, context, userReviver) => {
  * @returns {any} Parsed JavaScript value.
  */
 const JSONParseV2 = (text, reviver) => {
-  return JSON.parse(text, (key, value, context) => {
+  return JSON.parse(text, function (key, value, context) {
     const isNumber = typeof value === "number";
-    const isOutOfBounds =
-      value > Number.MAX_SAFE_INTEGER || value < Number.MIN_SAFE_INTEGER;
-    const isBigNumber = isNumber && isOutOfBounds;
-    const isInt = context && intRegex.test(context.source);
-    const isBigInt = isBigNumber && isInt;
+    const isBigNumber =
+      isNumber &&
+      (value > Number.MAX_SAFE_INTEGER || value < Number.MIN_SAFE_INTEGER);
+    const hasSource =
+      context !== undefined && typeof context.source === "string";
+    const isIntSource = hasSource && intRegex.test(context.source);
+    const isBigInt = isBigNumber && isIntSource;
 
-    if (isBigInt) return BigInt(context.source);
+    if (isBigInt) value = BigInt(context.source);
 
-    return value;
+    return applyUserReviver(reviver, this, key, value, context);
   });
 };
 
@@ -115132,19 +115964,9 @@ const applyReviverIteratively = (parsed, userReviver) => {
       }
     } else {
       const { parent, key } = node;
-      let value = parent[key];
+      let value = decodeMarkedString(parent[key]);
 
-      if (typeof value === "string") {
-        const isCustomFormatBigInt = customFormat.test(value);
-
-        if (isCustomFormatBigInt) {
-          value = BigInt(value.slice(0, -1));
-        } else {
-          const isNoise = noiseValue.test(value);
-
-          if (isNoise) value = value.slice(0, -1);
-        }
-      }
+      value = applyUserReviver(userReviver, parent, key, value);
 
       const isDeleted = value === undefined;
 
@@ -115212,7 +116034,8 @@ const serializeBigInts = (text) => {
  * @throws {SyntaxError} If text is not valid JSON.
  */
 const JSONParse = (text, reviver) => {
-  if (!text) return originalParse(text, reviver);
+  // Native JSON.parse coerces non-string input via toString, so delegate to it
+  if (typeof text !== "string" || !text) return originalParse(text, reviver);
 
   try {
     if (isContextSourceSupported()) return JSONParseV2(text, reviver); // Shortcut to a faster (2x) and simpler version
@@ -115220,15 +116043,21 @@ const JSONParse = (text, reviver) => {
     // Find and mark big numbers with "n"
     const serializedData = serializeBigInts(text);
 
-    return originalParse(serializedData, (key, value, context) =>
-      convertMarkedBigIntsReviver(key, value, context, reviver),
-    );
+    return originalParse(serializedData, function (key, value, context) {
+      return convertMarkedBigIntsReviver.call(
+        this,
+        key,
+        value,
+        context,
+        reviver,
+      );
+    });
   } catch (error) {
     if (error instanceof RangeError) {
       const serializedData = serializeBigInts(text);
       const parsed = originalParse(serializedData);
 
-      return applyReviverIteratively(parsed);
+      return applyReviverIteratively(parsed, reviver);
     }
 
     throw error;
@@ -115277,7 +116106,7 @@ class RequestError extends Error {
 // pkg/dist-src/index.js
 
 // pkg/dist-src/version.js
-var VERSION$4 = "10.0.16";
+var VERSION$4 = "10.0.19";
 
 // pkg/dist-src/defaults.js
 var defaults_default = {
@@ -115348,10 +116177,7 @@ async function fetchWrapper(requestOptions) {
   }
   const status = fetchResponse.status;
   const url = fetchResponse.url;
-  const responseHeaders = {};
-  for (const [key, value] of fetchResponse.headers) {
-    responseHeaders[key] = value;
-  }
+  const responseHeaders = Object.fromEntries(fetchResponse.headers);
   const octokitResponse = {
     url,
     status,
@@ -115421,7 +116247,7 @@ async function getResponseData(response) {
   }
 }
 function isJSONResponse(mimetype) {
-  return mimetype.type === "application/json" || mimetype.type === "application/scim+json";
+  return mimetype.type === "application/json" || mimetype.type === "application/graphql-response+json" || mimetype.type === "application/scim+json";
 }
 function toErrorMessage(data) {
   if (typeof data === "string") {
@@ -115433,9 +116259,9 @@ function toErrorMessage(data) {
   if (typeof data === "object" && data !== null && "message" in data) {
     const objectData = data;
     const suffix = "documentation_url" in objectData ? ` - ${objectData.documentation_url}` : "";
-    return Array.isArray(objectData.errors) ? `${objectData.message}: ${objectData.errors.map((v) => JSON.stringify(v)).join(", ")}${suffix}` : `${objectData.message}${suffix}`;
+    return Array.isArray(objectData.errors) ? `${objectData.message}: ${objectData.errors.map((v) => JSONStringify(v)).join(", ")}${suffix}` : `${objectData.message}${suffix}`;
   }
-  return `Unknown error: ${JSON.stringify(data)}`;
+  return `Unknown error: ${JSONStringify(data)}`;
 }
 
 // pkg/dist-src/with-defaults.js
@@ -118442,7 +119268,7 @@ async function ensureDurationSinceLastRun(minIntervalSinceLastRunMs) {
         waitTimeMs.toFixed(0) +
         "ms"
     );
-    return require$$4$1.scheduler.wait(waitTimeMs);
+    return require$$4$2.scheduler.wait(waitTimeMs);
   }
 }
 
@@ -118552,7 +119378,7 @@ function parseJsonOrYaml(raw, label) {
     // not JSON; try YAML next
   }
   try {
-    return YAML.parse(raw);
+    return parse$2(raw);
   } catch {
     warning(
       `${label} is non-empty but couldn't be parsed as JSON or YAML`
