@@ -87,6 +87,16 @@ jobs:
         if: ${{ always() && (env.BRANCH_NAME == 'main' || env.BRANCH_NAME == 'v2') }}
         run: npx badge 'CI Status (${{ env.BRANCH_NAME }})' '${{ env.build_status_message }}' '#${{ env.build_status_color }}' grey @plastic > badges/status_${{ env.BRANCH_NAME }}.svg
 
+      - id: make-badges-meta
+        if: ${{ always() && env.BRANCH_NAME == 'main' }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          license=$(node -p "require('./package.json').license")
+          runtime=$(sed -n 's/^ *using: *"\{0,1\}\(node[0-9]*\)"\{0,1\} *$/\1/p' action.yml | head -n 1)
+          npx badge 'version' "v${version}" '#007ec6' grey @plastic > badges/version.svg
+          npx badge 'license' "${license:-unknown}" '#007ec6' grey @plastic > badges/license.svg
+          npx badge 'runtime' "${runtime:-unknown}" '#5fa04e' grey @plastic > badges/runtime.svg
+
       - name: Github Pages Deploy
         uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
         if: always()
