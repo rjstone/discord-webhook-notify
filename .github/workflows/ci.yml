@@ -1,7 +1,6 @@
 name: Continuous Integration
 permissions:
-  contents: write
-  pages: write
+  contents: read
 
 on:
   push:
@@ -42,6 +41,9 @@ jobs:
   test-javascript:
     name: Unit Tests (jest)
     runs-on: ubuntu-latest
+    # Write access is only needed to push the badges to the gh-pages branch.
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout
@@ -86,7 +88,7 @@ jobs:
         run: npx badge 'CI Status (${{ env.BRANCH_NAME }})' '${{ env.build_status_message }}' '#${{ env.build_status_color }}' grey @plastic > badges/status_${{ env.BRANCH_NAME }}.svg
 
       - name: Github Pages Deploy
-        uses: peaceiris/actions-gh-pages@v4.1.0
+        uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
         if: always()
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
