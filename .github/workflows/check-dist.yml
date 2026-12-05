@@ -1,0 +1,55 @@
+name: Check dist
+permissions:
+  contents: read
+
+# The action runs dist/index.js directly (see action.yml), so dist/ must be
+# rebuilt whenever src/ or the runtime dependencies change. Dependabot bumps
+# the lockfile but never rebuilds dist/, so this fails its PRs until someone
+# runs `npm run package` and commits the result.
+
+on:
+  push:
+    branches:
+      - main
+      - v2
+  pull_request:
+    branches:
+      - main
+      - v2
+
+jobs:
+  check-dist:
+    name: Check dist is up to date
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        id: setup-node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - name: Install Dependencies
+        id: npm-ci
+        run: npm ci
+
+      - name: Build dist
+        id: build
+        run: npm run package
+
+      - name: Compare built dist with committed dist
+        id: diff
+        run: |
+          if [ -n "$(git status --porcelain -- dist)" ]; then
+            git status --short -- dist
+            git diff --stat -- dist
+            msg="Run 'npm run package' and commit the updated dist/."
+            echo "::error title=dist is out of date::$msg"
+            exit 1
+          fi
+          echo "dist/ is up to date."
