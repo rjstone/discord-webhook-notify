@@ -63,6 +63,6 @@
   "overrides": {
     "@fastify/busboy": "^3.2.7",
     "glob": "^15.0.0",
-    "minimatch": "^11.0.10"
+    "minimatch": "^11.0.31"
   }
 }
